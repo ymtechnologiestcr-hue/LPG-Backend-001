@@ -131,7 +131,20 @@ export const registerAgency = async (req, res) => {
     // Ensure every newly onboarded agency starts with its own valid default stock_area
     await resolveOrCreateAgencyStockAreaId(connection, agencyId);
 
-    // 4. Create an OWNER user for this new agency with default password
+    // 4. Ensure at most one OWNER user can exist per agency, then create the OWNER user
+    const [existingOwner] = await connection.execute(
+      "SELECT id FROM users WHERE agency_id = ? AND role = 'OWNER' LIMIT 1 FOR UPDATE",
+      [agencyId],
+    );
+
+    if (existingOwner.length > 0) {
+      await connection.rollback();
+      return res.status(409).json({
+        success: false,
+        message: "Only one OWNER account is allowed per agency.",
+      });
+    }
+
     // The owner can log in using email/phone + default password or OTP.
     const hashedPassword = await bcrypt.hash(DEFAULT_OWNER_PASSWORD, 10);
     await connection.execute(
@@ -159,6 +172,12 @@ export const registerAgency = async (req, res) => {
   } catch (error) {
     await connection.rollback();
     console.error("Error registering agency:", error);
+    if (error?.code === "ER_DUP_ENTRY" && String(error?.message || "").includes("uq_users_single_owner_per_agency")) {
+      return res.status(409).json({
+        success: false,
+        message: "Only one OWNER account is allowed per agency.",
+      });
+    }
     return res.status(500).json({
       success: false,
       message: "Server Error during agency registration.",

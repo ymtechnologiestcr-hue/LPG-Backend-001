@@ -1500,6 +1500,13 @@ export const createOwnerJobAssignmentUser = async (req, res) => {
       .toUpperCase();
     const systemRole = JOB_ROLE_TO_SYSTEM_ROLE[normalizedRole];
 
+    if (normalizedRole === "OWNER" || systemRole === "OWNER") {
+      return res.status(400).json({
+        success: false,
+        message: "Only one OWNER account is allowed per agency",
+      });
+    }
+
     if (!systemRole) {
       return res.status(400).json({
         success: false,
@@ -1796,6 +1803,16 @@ export const updateOwnerJobAssignmentUser = async (req, res) => {
       return res
         .status(400)
         .json({ success: false, message: "Valid user id is required" });
+    }
+
+    const normalizedRequestedRole = String(req.body?.role || "")
+      .trim()
+      .toUpperCase();
+    if (normalizedRequestedRole === "OWNER") {
+      return res.status(400).json({
+        success: false,
+        message: "Only one OWNER account is allowed per agency",
+      });
     }
 
     const {
