@@ -186,8 +186,7 @@ export const listIocOtps = async (req, res) => {
       LEFT JOIN drivers d ON d.id = s.driver_id
       LEFT JOIN users du ON du.id = d.user_id
       ${whereClause}
-      ORDER BY dso.created_at DESC
-      LIMIT 100
+      ORDER BY dso.created_at DESC, dso.id DESC
       `,
       params
     );
