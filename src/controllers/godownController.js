@@ -4,11 +4,15 @@ import {
   CARRY_FORWARD_DATE_EXPR,
   getDriverCarryForward,
 } from "../utils/driverCarryForward.js";
-import { recordPurchaseInDailySnapshot } from "../utils/stockLedger.js";
+import {
+  recordPurchaseInDailySnapshot,
+  syncTodaySnapshotWithLiveStock,
+} from "../utils/stockLedger.js";
 import {
   getAgencyProductFilterParams,
   getAgencyProductSqlFilter,
 } from "../utils/agencyStockScope.js";
+import { resolvePublicMediaUrl } from "../utils/mediaUrl.js";
 
 const DEFAULT_STOCK_AREA_ID = 1;
 const DATE_ONLY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
@@ -893,7 +897,6 @@ export const getStockInLoads = async (req, res) => {
     `, [agencyId]);
 
     const result = [];
-    let index = 1;
 
     for (const row of purchaseLoads) {
       const isTripActive = Boolean(
@@ -913,7 +916,9 @@ export const getStockInLoads = async (req, res) => {
 
       result.push({
         id: row.load_id,
-        load: `Load-${index++}`,
+        // Use the permanent purchase_loads primary key for the label. A
+        // position-based label changes whenever a newer trip is inserted.
+        load: `Load-${row.load_id}`,
         date: row.load_date,
         driver_id: row.driver_id,
         driver: row.driver_name || "Unknown Driver",
@@ -927,6 +932,7 @@ export const getStockInLoads = async (req, res) => {
         tripEndedAt: row.trip_ended_at || null,
         isTripActive,
         canApprove,
+        invoiceImageUrl: resolvePublicMediaUrl(row.invoice_url),
       });
     }
 
@@ -947,7 +953,8 @@ export const getStockInLoads = async (req, res) => {
 
         result.push({
           id: row.load_id,
-          load: `Load-${index++}`,
+          // Legacy purchase transactions also need a stable label.
+          load: `Load-${row.load_id}`,
           date: row.load_date,
           driver_id: row.driver_id,
           driver: row.driver_name || "Unknown Driver",
@@ -1054,7 +1061,7 @@ export const getStockInLoadDetail = async (req, res) => {
           vehicle: loadRows[0].vehicle_number || "N/A",
           depot: "HP Gas Depot - Sector 12",
           invoice: loadRows[0].invoice_number || `INV-${loadId}`,
-          invoiceImageUrl: loadRows[0].invoice_url || null,
+          invoiceImageUrl: resolvePublicMediaUrl(loadRows[0].invoice_url),
           qty: totalQty,
           status: mapStatus(loadRows[0].load_status),
           rawStatus: loadRows[0].load_status,
@@ -1145,7 +1152,7 @@ export const getStockInLoadDetail = async (req, res) => {
         vehicle: rows[0].vehicle_number,
         depot: "HP Gas Depot - Sector 12",
         invoice: rows[0].invoice_number || `INV-${loadId}`,
-        invoiceImageUrl: rows[0].invoice_url || null,
+        invoiceImageUrl: resolvePublicMediaUrl(rows[0].invoice_url),
         qty: totalQty,
         status:
           Number(rows[0].isApproved) === 1
@@ -1688,16 +1695,7 @@ export const createStockOutLoad = async (req, res) => {
         await consumeStockMetric(connection, productId, "system_empty_quantity", emptyQty, req.user.agency_id);
 
         try {
-          await connection.query(
-            `
-            UPDATE daily_stock_snapshots
-            SET empty_closing = GREATEST(COALESCE(empty_closing, 0) - ?, 0),
-                system_empty_closing = GREATEST(COALESCE(system_empty_closing, 0) - ?, 0),
-                updated_at = NOW()
-            WHERE agency_id = ? AND product_id = ? AND snapshot_date = CURDATE()
-            `,
-            [emptyQty, emptyQty, req.user.agency_id, productId]
-          );
+          await syncTodaySnapshotWithLiveStock(connection, req.user.agency_id, productId);
         } catch (e) {
           console.warn("Could not sync empty_closing in createStockOutLoad:", e.message);
         }
@@ -2183,6 +2181,12 @@ export const createDefectiveLoad = async (req, res) => {
         productId,
         defectiveQuantity: qty,
       }, req.user.agency_id);
+
+      try {
+        await syncTodaySnapshotWithLiveStock(connection, req.user.agency_id, productId);
+      } catch (e) {
+        console.warn("Could not sync snapshot in createDefectiveLoad:", e.message);
+      }
     }
 
     await connection.commit();
@@ -2716,6 +2720,12 @@ export const createDriverAllocation = async (req, res) => {
 
       await consumeStockQuantity(connection, productId, quantity, req.user.agency_id);
 
+      try {
+        await syncTodaySnapshotWithLiveStock(connection, req.user.agency_id, productId);
+      } catch (e) {
+        console.warn("Could not sync snapshot in createDriverAllocation:", e.message);
+      }
+
       await connection.execute(
         `
         INSERT INTO stock_transactions
@@ -3031,20 +3041,6 @@ export const approveReturnByCondition = async (req, res) => {
           productId: Number(row.product_id),
           emptyQuantity: Number(row.quantity || 0),
         }, effectiveAgencyId);
-
-        try {
-          await connection.query(
-            `
-            UPDATE daily_stock_snapshots
-            SET empty_closing = COALESCE(empty_closing, 0) + ?,
-                updated_at = NOW()
-            WHERE agency_id = ? AND product_id = ? AND snapshot_date = CURDATE()
-            `,
-            [Number(row.quantity || 0), effectiveAgencyId, Number(row.product_id)]
-          );
-        } catch (e) {
-          console.warn("Could not sync empty_closing in approveReturnByCondition:", e.message);
-        }
       }
 
       if (condition === "normal") {
@@ -3059,6 +3055,12 @@ export const approveReturnByCondition = async (req, res) => {
           productId: Number(row.product_id),
           defectiveQuantity: Number(row.quantity || 0),
         }, effectiveAgencyId);
+      }
+
+      try {
+        await syncTodaySnapshotWithLiveStock(connection, effectiveAgencyId, Number(row.product_id));
+      } catch (e) {
+        console.warn("Could not sync snapshot in approveReturnByCondition:", e.message);
       }
     }
 
@@ -3564,7 +3566,7 @@ export const approveCommercialDriverBooking = async (req, res) => {
     });
 
     for (const [productId, requiredQty] of requiredByProduct.entries()) {
-      const availableQty = await getAvailableStockForUpdate(connection, productId);
+      const availableQty = await getAvailableStockForUpdate(connection, productId, req.user.agency_id);
 
       if (availableQty < requiredQty) {
         await connection.rollback();
@@ -3579,8 +3581,14 @@ export const approveCommercialDriverBooking = async (req, res) => {
       await consumeStockQuantity(
         connection,
         Number(row.product_id),
-        Number(row.quantity || 0)
+        Number(row.quantity || 0),
+        req.user.agency_id
       );
+      try {
+        await syncTodaySnapshotWithLiveStock(connection, req.user.agency_id, Number(row.product_id));
+      } catch (e) {
+        console.warn("Could not sync snapshot in approveCommercialDriverBooking:", e.message);
+      }
     }
 
     await connection.execute(

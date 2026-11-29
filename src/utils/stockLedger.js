@@ -344,6 +344,163 @@ export const ensureDailyStockSnapshot = async (
 };
 
 /**
+ * Synchronizes today's (`CURDATE()`) `daily_stock_snapshots` closing columns
+ * directly with the canonical `stock` table so owner stock ledger views never
+ * drift from Godown Manager live stock counts.
+ */
+export const syncTodaySnapshotWithLiveStock = async (
+  connection,
+  agencyId,
+  productId = null,
+  stockAreaId = null
+) => {
+  const conn = connection || (await db.getConnection());
+  const shouldRelease = !connection;
+
+  try {
+    const safeAgencyId = Number(agencyId || 1);
+    await ensureDailyStockSnapshot(conn, safeAgencyId, null, stockAreaId);
+
+    const productFilter = productId ? `AND dss.product_id = ?` : "";
+    const areaFilter = stockAreaId ? `AND dss.stock_area_id = ?` : "";
+
+    const stockProductFilter = productId ? `AND s.product_id = ?` : "";
+    const stockAreaFilter = stockAreaId ? `AND (s.stock_area_id = ? OR s.stock_area_id IS NULL)` : "";
+
+    const params = [safeAgencyId];
+    if (productId) params.push(Number(productId));
+    if (stockAreaId) params.push(Number(stockAreaId));
+
+    const [liveRows] = await conn.query(
+      `
+      SELECT
+        s.product_id,
+        COALESCE(SUM(COALESCE(s.quantity, 0)), 0) AS qty,
+        COALESCE(SUM(COALESCE(s.system_quantity, 0)), 0) AS sys_qty,
+        COALESCE(SUM(COALESCE(s.empty_quantity, 0)), 0) AS empty_qty,
+        COALESCE(SUM(COALESCE(s.system_empty_quantity, 0)), 0) AS sys_empty_qty,
+        COALESCE(SUM(COALESCE(s.defective_quantity, 0)), 0) AS def_qty
+      FROM stock s
+      WHERE s.agency_id = ?
+        ${stockProductFilter}
+        ${stockAreaFilter}
+      GROUP BY s.product_id
+      `,
+      params
+    );
+
+    const [areas] = await conn.query(
+      `SELECT id FROM stock_areas WHERE agency_id = ? ORDER BY id ASC`,
+      [safeAgencyId]
+    );
+    const hasSingleArea = areas.length <= 1;
+
+    for (const live of liveRows) {
+      if (stockAreaId || hasSingleArea) {
+        const updateParams = [
+          Number(live.qty || 0),
+          Number(live.sys_qty || 0),
+          Number(live.empty_qty || 0),
+          Number(live.sys_empty_qty || 0),
+          Number(live.def_qty || 0),
+          safeAgencyId,
+          Number(live.product_id),
+        ];
+        if (stockAreaId) updateParams.push(Number(stockAreaId));
+
+        await conn.query(
+          `
+          UPDATE daily_stock_snapshots dss
+          SET dss.closing_stock = ?,
+              dss.system_closing = ?,
+              dss.empty_closing = ?,
+              dss.system_empty_closing = ?,
+              dss.defective_qty = ?,
+              dss.updated_at = NOW()
+          WHERE dss.agency_id = ?
+            AND dss.product_id = ?
+            AND dss.snapshot_date = CURDATE()
+            ${areaFilter}
+          `,
+          updateParams
+        );
+      } else {
+        // Multi-area agency without a specific area filter: sync each area row individually
+        const [areaLiveRows] = await conn.query(
+          `
+          SELECT
+            s.stock_area_id,
+            COALESCE(SUM(COALESCE(s.quantity, 0)), 0) AS qty,
+            COALESCE(SUM(COALESCE(s.system_quantity, 0)), 0) AS sys_qty,
+            COALESCE(SUM(COALESCE(s.empty_quantity, 0)), 0) AS empty_qty,
+            COALESCE(SUM(COALESCE(s.system_empty_quantity, 0)), 0) AS sys_empty_qty,
+            COALESCE(SUM(COALESCE(s.defective_quantity, 0)), 0) AS def_qty
+          FROM stock s
+          WHERE s.agency_id = ?
+            AND s.product_id = ?
+            AND s.stock_area_id IS NOT NULL
+          GROUP BY s.stock_area_id
+          `,
+          [safeAgencyId, Number(live.product_id)]
+        );
+        for (const al of areaLiveRows) {
+          await conn.query(
+            `
+            UPDATE daily_stock_snapshots dss
+            SET dss.closing_stock = ?,
+                dss.system_closing = ?,
+                dss.empty_closing = ?,
+                dss.system_empty_closing = ?,
+                dss.defective_qty = ?,
+                dss.updated_at = NOW()
+            WHERE dss.agency_id = ?
+              AND dss.stock_area_id = ?
+              AND dss.product_id = ?
+              AND dss.snapshot_date = CURDATE()
+            `,
+            [
+              Number(al.qty || 0),
+              Number(al.sys_qty || 0),
+              Number(al.empty_qty || 0),
+              Number(al.sys_empty_qty || 0),
+              Number(al.def_qty || 0),
+              safeAgencyId,
+              Number(al.stock_area_id),
+              Number(live.product_id),
+            ]
+          );
+        }
+      }
+    }
+
+    if (!liveRows.length && productId) {
+      const zeroParams = [safeAgencyId, Number(productId)];
+      if (stockAreaId) zeroParams.push(Number(stockAreaId));
+      await conn.query(
+        `
+        UPDATE daily_stock_snapshots dss
+        SET dss.closing_stock = 0,
+            dss.system_closing = 0,
+            dss.empty_closing = 0,
+            dss.system_empty_closing = 0,
+            dss.defective_qty = 0,
+            dss.updated_at = NOW()
+        WHERE dss.agency_id = ?
+          ${productFilter}
+          AND dss.snapshot_date = CURDATE()
+          ${areaFilter}
+        `,
+        zeroParams
+      );
+    }
+  } finally {
+    if (shouldRelease) {
+      conn.release();
+    }
+  }
+};
+
+/**
  * Increments today's purchase quantity and closing stock in daily_stock_snapshots.
  * opening_stock is strictly preserved.
  */
@@ -373,13 +530,13 @@ export const recordPurchaseInDailySnapshot = async (
       `
       UPDATE daily_stock_snapshots
       SET purchase_qty = purchase_qty + ?,
-          closing_stock = closing_stock + ?,
-          system_closing = system_closing + ?,
           updated_at = NOW()
       WHERE agency_id = ? AND stock_area_id = ? AND product_id = ? AND snapshot_date = CURDATE()
       `,
-      [qty, qty, qty, safeAgencyId, effectiveAreaId, Number(productId)]
+      [qty, safeAgencyId, effectiveAreaId, Number(productId)]
     );
+
+    await syncTodaySnapshotWithLiveStock(conn, safeAgencyId, Number(productId), effectiveAreaId);
   } finally {
     if (shouldRelease) {
       conn.release();

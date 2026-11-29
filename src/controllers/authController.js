@@ -107,9 +107,13 @@ const getUserByIdentifier = async (identifier) => {
   return rows[0] || null;
 };
 
-const validateRoleAndStatus = (user) => {
+const validateRoleAndStatus = (user, requiredRole = null) => {
   if (!user) {
     return { ok: false, status: 404, message: "User not found" };
+  }
+
+  if (requiredRole && user.role !== requiredRole) {
+    return { ok: false, status: 403, message: `Only ${requiredRole} users can access this dashboard` };
   }
 
   if (!ALLOWED_ROLES.includes(user.role)) {
@@ -209,7 +213,7 @@ export const identifyAuthMethod = async (req, res) => {
     }
 
     const user = await getUserByIdentifier(identifier);
-    const validation = validateRoleAndStatus(user);
+    const validation = validateRoleAndStatus(user, req.requiredRole);
 
     if (!validation.ok) {
       return res.status(validation.status).json({
@@ -252,7 +256,7 @@ export const loginWithPassword = async (req, res) => {
     }
 
     const user = await getUserByIdentifier(identifier);
-    const validation = validateRoleAndStatus(user);
+    const validation = validateRoleAndStatus(user, req.requiredRole);
 
     if (!validation.ok) {
       return res.status(validation.status).json({
@@ -300,7 +304,7 @@ export const requestOtpLogin = async (req, res) => {
     }
 
     const user = await getUserByIdentifier(identifier);
-    const validation = validateRoleAndStatus(user);
+    const validation = validateRoleAndStatus(user, req.requiredRole);
 
     if (!validation.ok) {
       return res.status(validation.status).json({
@@ -351,7 +355,7 @@ export const verifyOtpLogin = async (req, res) => {
     }
 
     const user = await getUserByIdentifier(identifier);
-    const validation = validateRoleAndStatus(user);
+    const validation = validateRoleAndStatus(user, req.requiredRole);
 
     if (!validation.ok) {
       return res.status(validation.status).json({

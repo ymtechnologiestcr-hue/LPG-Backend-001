@@ -1,5 +1,6 @@
 import db from "../config/db.js";
 import { resolveOrCreateAgencyStockAreaId } from "../utils/agencyStockScope.js";
+import { syncTodaySnapshotWithLiveStock } from "../utils/stockLedger.js";
 
 const DEFAULT_STOCK_AREA_ID = 1;
 
@@ -51,17 +52,7 @@ const deductSystemQuantity = async (connection, productId, qty, agencyId = 1) =>
 
   // Reflect in today's daily_stock_snapshots
   try {
-    await connection.query(
-      `
-      UPDATE daily_stock_snapshots
-      SET system_sales_qty = system_sales_qty + ?,
-          system_closing = system_closing - ?,
-          system_empty_closing = system_empty_closing + ?,
-          updated_at = NOW()
-      WHERE agency_id = ? AND product_id = ? AND snapshot_date = CURDATE()
-      `,
-      [amount, amount, amount, agencyId, Number(productId)]
-    );
+    await syncTodaySnapshotWithLiveStock(connection, agencyId, Number(productId));
   } catch (err) {
     console.warn("Could not sync daily_stock_snapshots in deductSystemQuantity:", err.message);
   }

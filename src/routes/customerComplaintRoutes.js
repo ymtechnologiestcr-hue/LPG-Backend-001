@@ -10,6 +10,16 @@ import {
 
 const router = express.Router();
 
+router.use((req, res, next) => {
+  if (String(req.user?.role || "").toUpperCase() !== "SUPPORT") {
+    return res.status(403).json({
+      success: false,
+      message: "Only SUPPORT users can access customer support features",
+    });
+  }
+  return next();
+});
+
 router.get("/issue-types", getComplaintIssueTypes);
 router.get("/customers", getComplaintCustomers);
 router.get("/complaints", getCustomerComplaints);

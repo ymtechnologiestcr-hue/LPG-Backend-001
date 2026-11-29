@@ -1421,22 +1421,23 @@ export const getOwnerStockInventoryReport = async (req, res) => {
     const agencyId = req.user?.agency_id || 1;
     const { start, end, startDate, endDate, label } = parseReportDateRange(req);
 
-    // Fetch agency-scoped products
+    // Fetch agency-scoped products aggregated across stock areas (matches Godown Manager source of truth)
     const [products] = await connection.query(
       `
       SELECT
         p.id,
         p.name,
         p.type,
-        COALESCE(s.quantity, 0) AS physical_stock,
-        COALESCE(s.system_quantity, s.quantity, 0) AS system_stock,
-        COALESCE(s.empty_quantity, 0) AS empty_physical_stock,
-        COALESCE(s.system_empty_quantity, s.empty_quantity, 0) AS empty_system_stock,
-        COALESCE(s.defective_quantity, 0) AS defective_quantity
+        COALESCE(SUM(COALESCE(s.quantity, 0)), 0) AS physical_stock,
+        COALESCE(SUM(COALESCE(s.system_quantity, 0)), 0) AS system_stock,
+        COALESCE(SUM(COALESCE(s.empty_quantity, 0)), 0) AS empty_physical_stock,
+        COALESCE(SUM(COALESCE(s.system_empty_quantity, 0)), 0) AS empty_system_stock,
+        COALESCE(SUM(COALESCE(s.defective_quantity, 0)), 0) AS defective_quantity
       FROM products p
       LEFT JOIN stock s ON s.product_id = p.id AND s.agency_id = ?
       WHERE p.type IN ('DOMESTIC', 'COMMERCIAL')
         AND ${getAgencyProductSqlFilter("p")}
+      GROUP BY p.id, p.name, p.type
       ORDER BY p.type DESC, p.name ASC
       `,
       [agencyId, ...getAgencyProductFilterParams(agencyId)]
@@ -1821,14 +1822,17 @@ export const getOwnerComplaintsLogReport = async (req, res) => {
 /**
  * 6. Reports Module – Cash Flow Report
  * Inflows: Driver Cash Collections, Office Sales - Cash, Customer Credit Payments Received, Other Receipts
- * Outflows: Driver Expenses, Office Expenses, Supplier Payments, Other Payments
+ * Outflows: Driver Expenses, Office Expenses, Supplier Payments
  * Closing Balance = Opening + Inflows - Outflows
  * Cash / Bank / UPI summary breakdown
  */
 export const getOwnerCashFlowReport = async (req, res) => {
   const connection = await db.getConnection();
   try {
-    const agencyId = req.user?.agency_id || 1;
+    const agencyId = req.user?.agency_id;
+    if (!agencyId) {
+      return res.status(403).json({ success: false, message: "Agency context is required" });
+    }
     const { start, end, startDate, endDate, label } = parseReportDateRange(req);
 
     // 1. Opening Cash Balance from previous closings
@@ -1842,10 +1846,31 @@ export const getOwnerCashFlowReport = async (req, res) => {
       [agencyId, startDate]
     );
 
-    let openingCashBalance = 50000; // Realistic default opening
+    let openingCashBalance = null;
     if (priorClosing.length > 0) {
-      openingCashBalance = Number(priorClosing[0].total_cash || priorClosing[0].petty_cash || 50000);
+      openingCashBalance = Number(priorClosing[0].petty_cash ?? priorClosing[0].total_cash ?? 0);
+    } else {
+      // If no earlier closing exists, use an explicitly recorded opening balance.
+      const [openingTable] = await connection.query(
+        `SELECT 1 FROM information_schema.tables
+         WHERE table_schema = DATABASE() AND table_name = 'cashier_openings' LIMIT 1`
+      );
+      if (openingTable.length > 0) {
+        const [openingRows] = await connection.query(
+          `
+          SELECT opening_amount
+          FROM cashier_openings
+          WHERE agency_id = ? AND DATE(started_at) <= ?
+          ORDER BY id DESC LIMIT 1
+          `,
+          [agencyId, startDate]
+        );
+        if (openingRows.length > 0) {
+          openingCashBalance = Number(openingRows[0].opening_amount ?? 0);
+        }
+      }
     }
+    const openingCashForCalculation = openingCashBalance ?? 0;
 
     // 2. Driver Cash Collections (SETTLED cash)
     const [driverCash] = await connection.query(
@@ -1950,11 +1975,8 @@ export const getOwnerCashFlowReport = async (req, res) => {
     );
     const supplierPaymentsCash = Number(supplierPayments[0]?.total || 0);
 
-    // 9. Other Cash Payments
-    const otherCashPayments = 0;
-
-    const totalCashOutflows = driverExpensesCash + officeExpensesCash + supplierPaymentsCash + otherCashPayments;
-    const closingCashBalance = openingCashBalance + totalCashInflows - totalCashOutflows;
+    const totalCashOutflows = driverExpensesCash + officeExpensesCash + supplierPaymentsCash;
+    const closingCashBalance = openingCashForCalculation + totalCashInflows - totalCashOutflows;
 
     // Mode-wise Summary: Cash vs Bank vs UPI
     const [upiInflowRows] = await connection.query(
@@ -1995,14 +2017,13 @@ export const getOwnerCashFlowReport = async (req, res) => {
           driverExpenses: driverExpensesCash,
           officeExpenses: officeExpensesCash,
           supplierPayments: supplierPaymentsCash,
-          otherCashPayments,
           totalOutflows: totalCashOutflows,
         },
         closingCashBalance,
         paymentModeSummary: {
           cash: { inflows: totalCashInflows, outflows: totalCashOutflows, net: totalCashInflows - totalCashOutflows },
-          upi: { inflows: upiInflows, outflows: 0, net: upiInflows },
-          bankOnline: { inflows: bankInflows, outflows: 0, net: bankInflows },
+          upi: { inflows: upiInflows },
+          bankOnline: { inflows: bankInflows },
         },
       },
     });

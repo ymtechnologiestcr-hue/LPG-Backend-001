@@ -2,8 +2,6 @@ import express from "express";
 import multer from "multer";
 import { put } from "@vercel/blob";
 import path from "path";
-import { fileURLToPath } from "url";
-import fs from "fs";
 import os from "os";
 import { bulkUploadCustomers } from "../controllers/customerBulkUploadController.js";
 import {
@@ -11,55 +9,16 @@ import {
   submitPurchaseTrip,
   startEmptyCylinderTrip,
 } from "../controllers/purchaseController.js";
+import {
+  isAllowedMediaDownloadUrl,
+  resolvePublicMediaUrl,
+  resolveUploadedBlobUrl,
+} from "../utils/mediaUrl.js";
 
 const router = express.Router();
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const odometerUploadsDir = path.join(__dirname, "../../uploads/odometers");
-const documentUploadsDir = path.join(
-  __dirname,
-  "../../uploads/supporting-documents",
-);
-
-// Ensure directory exists
-if (!fs.existsSync(odometerUploadsDir)) {
-  fs.mkdirSync(odometerUploadsDir, { recursive: true });
-}
-
-if (!fs.existsSync(documentUploadsDir)) {
-  fs.mkdirSync(documentUploadsDir, { recursive: true });
-}
-
-const odometerStorage = multer.diskStorage({
-  destination: (_req, _file, cb) => cb(null, odometerUploadsDir),
-  filename: (_req, file, cb) => {
-    const ext = path.extname(file.originalname) || ".jpg";
-    cb(null, `odometer_${Date.now()}${ext}`);
-  },
-});
-
-const supportingDocumentStorage = multer.diskStorage({
-  destination: (_req, _file, cb) => cb(null, documentUploadsDir),
-  filename: (_req, file, cb) => {
-    const ext = path.extname(file.originalname) || ".jpg";
-    cb(null, `document_${Date.now()}${ext}`);
-  },
-});
-
-const odometerUpload = multer({
-  storage: odometerStorage,
-  limits: { fileSize: 10 * 1024 * 1024 }, // 10 MB max
-  fileFilter: (_req, file, cb) => {
-    if (!file.mimetype.startsWith("image/")) {
-      return cb(new Error("Only image files are allowed"));
-    }
-    cb(null, true);
-  },
-});
-
 const supportingDocumentUpload = multer({
-  storage: supportingDocumentStorage,
+  storage: multer.memoryStorage(),
   limits: { fileSize: 10 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
     if (
@@ -109,7 +68,7 @@ router.post(
           contentType: file.mimetype,
           addRandomSuffix: true,
         });
-        odometerUrl = blob.url;
+        odometerUrl = resolveUploadedBlobUrl(blob);
       }
 
       // 2. Upload Invoice Image if present
@@ -124,7 +83,7 @@ router.post(
           contentType: file.mimetype,
           addRandomSuffix: true,
         });
-        invoiceUrl = blob.url;
+        invoiceUrl = resolveUploadedBlobUrl(blob);
       }
 
       const action = req.body.action; // "START" | "END" | null
@@ -194,18 +153,85 @@ router.post(
   },
 );
 
-// POST /api/upload/supporting-document  → returns { url: "/uploads/supporting-documents/<filename>" }
+// Store invoice images in durable object storage and return the public URL.
 router.post(
   "/supporting-document",
   supportingDocumentUpload.single("file"),
-  (req, res) => {
+  async (req, res) => {
     if (!req.file) {
       return res.status(400).json({ message: "No file provided" });
     }
-    const url = `/uploads/supporting-documents/${req.file.filename}`;
-    res.json({ url });
+
+    try {
+      const ext = path.extname(req.file.originalname) || ".jpg";
+      const filename = `uploads/supporting-documents/document_${Date.now()}_${Math.round(Math.random() * 1000)}${ext}`;
+      const blob = await put(filename, req.file.buffer, {
+        access: "public",
+        token: process.env.BLOB_READ_WRITE_TOKEN,
+        contentType: req.file.mimetype,
+        addRandomSuffix: true,
+      });
+
+      const url = resolveUploadedBlobUrl(blob);
+      return res.json({ url, pathname: blob.pathname });
+    } catch (error) {
+      console.error("Supporting document upload error:", error);
+      return res.status(500).json({
+        success: false,
+        message: "Failed to store supporting document",
+      });
+    }
   },
 );
+
+// Proxy attachment downloads for Vercel Blob documents so web browsers download
+// cleanly without opening-in-tab issues or filename truncation.
+router.get("/download", async (req, res) => {
+  try {
+    const rawUrl = req.query?.url ? String(req.query.url) : "";
+    const resolvedUrl = resolvePublicMediaUrl(rawUrl);
+
+    if (!resolvedUrl || !isAllowedMediaDownloadUrl(resolvedUrl)) {
+      return res.status(400).json({
+        success: false,
+        message: "A valid storage document URL is required",
+      });
+    }
+
+    const upstream = await fetch(resolvedUrl);
+    if (!upstream.ok) {
+      return res.status(upstream.status).json({
+        success: false,
+        message: `Document unavailable (${upstream.status})`,
+      });
+    }
+
+    const requestedName = req.query?.filename ? String(req.query.filename) : "";
+    const fallbackName =
+      new URL(resolvedUrl).pathname.split("/").pop() || "invoice.jpg";
+    const safeFilename = (requestedName || fallbackName).replace(
+      /[^a-zA-Z0-9._-]/g,
+      "_",
+    );
+    const contentType =
+      upstream.headers.get("content-type") || "application/octet-stream";
+    const buffer = Buffer.from(await upstream.arrayBuffer());
+
+    res.setHeader("Content-Type", contentType);
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="${safeFilename}"`,
+    );
+    res.setHeader("Cache-Control", "private, max-age=300");
+    return res.send(buffer);
+  } catch (error) {
+    console.error("Supporting document download proxy error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to download supporting document",
+    });
+  }
+});
 
 const excelUpload = multer({
   dest: os.tmpdir(),
@@ -245,7 +271,7 @@ router.post("/image", imageUpload.single("image"), async (req, res) => {
 
     res.json({
       success: true,
-      url: blob.url,
+      url: resolveUploadedBlobUrl(blob),
       pathname: blob.pathname,
     });
   } catch (error) {

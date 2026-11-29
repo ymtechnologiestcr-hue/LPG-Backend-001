@@ -1,4 +1,5 @@
 import db from "../config/db.js";
+import { resolvePublicMediaUrl } from "../utils/mediaUrl.js";
 
 export const createExpense = async (req, res) => {
   const connection = await db.getConnection();
@@ -29,13 +30,14 @@ export const createExpense = async (req, res) => {
     }
 
     const agencyId = req.user.agency_id;
+    const resolvedBillUrl = resolvePublicMediaUrl(billUrl);
 
     const [result] = await connection.query(
       `
       INSERT INTO expenses (category, description, amount, bill_url, created_by, status, agency_id)
       VALUES (?, ?, ?, ?, ?, 'PENDING', ?)
       `,
-      [category, description, parsedAmount, billUrl, createdBy, agencyId]
+      [category, description, parsedAmount, resolvedBillUrl, createdBy, agencyId]
     );
 
     return res.status(201).json({
@@ -46,7 +48,7 @@ export const createExpense = async (req, res) => {
         category,
         description,
         amount: parsedAmount,
-        billUrl,
+        billUrl: resolvedBillUrl,
         status: "PENDING",
       },
     });

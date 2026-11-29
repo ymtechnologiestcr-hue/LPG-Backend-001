@@ -9,6 +9,7 @@ import {
   getAgencyProductSqlFilter,
   resolveOrCreateAgencyStockAreaId,
 } from "../utils/agencyStockScope.js";
+import { resolvePublicMediaUrl } from "../utils/mediaUrl.js";
 
 const DEFAULT_PURCHASE_STOCK_AREA_ID = 2;
 const purchaseTripColumnCache = new Map();
@@ -304,7 +305,7 @@ const getTripOverview = async (connection, tripId, agencyId) => {
         ervNumber: row.erv_number || null,
         assignedBy: row.assigned_by_name || "Godown",
         status: row.status,
-        invoiceUrl: row.invoice_url || null,
+        invoiceUrl: resolvePublicMediaUrl(row.invoice_url),
         dispatchedAt: row.dispatched_at,
         acceptedAt: row.accepted_at,
         completedAt: row.completed_at,
@@ -328,15 +329,15 @@ const getTripOverview = async (connection, tripId, agencyId) => {
     endOdometerReading: trip.end_odometer_reading
       ? Number(trip.end_odometer_reading)
       : null,
-    odometerImageUrl: trip.odometer_image_url,
-    endOdometerImageUrl: trip.end_odometer_image_url,
+    odometerImageUrl: resolvePublicMediaUrl(trip.odometer_image_url),
+    endOdometerImageUrl: resolvePublicMediaUrl(trip.end_odometer_image_url),
     status: trip.status,
     startedAt: trip.started_at,
     endedAt: trip.ended_at,
     loads: loadRows.map((row) => ({
       id: row.id,
       productType: row.product_type,
-      invoiceUrl: row.invoice_url,
+      invoiceUrl: resolvePublicMediaUrl(row.invoice_url),
       invoiceSource: row.invoice_source,
       invoiceNumber: row.invoice_number,
       totalQuantity: Number(row.total_quantity || 0),
@@ -349,7 +350,7 @@ const getTripOverview = async (connection, tripId, agencyId) => {
       category: row.category,
       description: row.description,
       amount: Number(row.amount || 0),
-      billUrl: row.bill_url,
+      billUrl: resolvePublicMediaUrl(row.bill_url),
       status: row.status,
       createdAt: row.created_at,
     })),
@@ -600,12 +601,13 @@ export const startPurchaseTrip = async (req, res) => {
       });
     }
 
+    const resolvedOdometerImageUrl = resolvePublicMediaUrl(odometerImageUrl);
     const [result] = await connection.query(
       `
       INSERT INTO purchase_trips (purchase_manager_id, stock_area_id, odometer_reading, odometer_image_url, status, agency_id)
       VALUES (?, ?, ?, ?, 'IN_PROGRESS', ?)
       `,
-      [parsedUserId, parsedStockAreaId, parsedOdometer, odometerImageUrl, req.user.agency_id],
+      [parsedUserId, parsedStockAreaId, parsedOdometer, resolvedOdometerImageUrl, req.user.agency_id],
     );
 
     return res.status(201).json({
@@ -755,7 +757,7 @@ export const startEmptyCylinderTrip = async (req, res) => {
         parsedUserId,
         DEFAULT_PURCHASE_STOCK_AREA_ID,
         parsedOdometer,
-        odometerImageUrl,
+        resolvePublicMediaUrl(odometerImageUrl),
         parsedLoadId,
         req.user.agency_id,
       ]
@@ -883,6 +885,14 @@ export const getPurchaseTrips = async (req, res) => {
 
     await ensureEmptyCylinderLoadTables(connection);
     await ensurePurchaseTripEmptyColumns(connection);
+    const hasEndOdometerReading = await hasPurchaseTripColumn(
+      connection,
+      "end_odometer_reading",
+    );
+    const hasEndOdometerImage = await hasPurchaseTripColumn(
+      connection,
+      "end_odometer_image_url",
+    );
 
     // An empty trip has no purchase_loads: it counts as the single godown
     // dispatch it was started from, and its cylinders come from that load's
@@ -895,6 +905,8 @@ export const getPurchaseTrips = async (req, res) => {
         pt.trip_type,
         pt.empty_load_id,
         pt.odometer_reading,
+        ${hasEndOdometerReading ? "pt.end_odometer_reading" : "NULL"} AS end_odometer_reading,
+        ${hasEndOdometerImage ? "pt.end_odometer_image_url" : "NULL"} AS end_odometer_image_url,
         pt.started_at,
         pt.ended_at,
         CASE
@@ -954,6 +966,11 @@ export const getPurchaseTrips = async (req, res) => {
         emptyLoadId: row.empty_load_id ? Number(row.empty_load_id) : null,
         status: formatTripStatus(row.status),
         startKm: Number(row.odometer_reading || 0),
+        endKm:
+          row.end_odometer_reading == null
+            ? null
+            : Number(row.end_odometer_reading),
+        endOdometerImageUrl: resolvePublicMediaUrl(row.end_odometer_image_url),
         startedAt: row.started_at,
         endedAt: row.ended_at,
         loadsCount: Number(row.loads_count || 0),
@@ -1017,7 +1034,7 @@ export const getPurchaseLoads = async (req, res) => {
         id: row.id,
         tripId: row.trip_id,
         productType: row.product_type,
-        invoiceUrl: row.invoice_url,
+        invoiceUrl: resolvePublicMediaUrl(row.invoice_url),
         invoiceSource: row.invoice_source,
         invoiceNumber: row.invoice_number,
         totalQuantity: Number(row.total_quantity || 0),
@@ -1094,7 +1111,7 @@ export const getPurchaseLoadDetail = async (req, res) => {
         id: rows[0].id,
         tripId: rows[0].trip_id,
         productType: rows[0].product_type,
-        invoiceUrl: rows[0].invoice_url,
+        invoiceUrl: resolvePublicMediaUrl(rows[0].invoice_url),
         invoiceSource: rows[0].invoice_source,
         invoiceNumber: rows[0].invoice_number,
         totalQuantity: Number(rows[0].total_quantity || 0),
@@ -1593,7 +1610,7 @@ const getPurchaseLoadDetailData = async (connection, loadId, agencyId) => {
     id: rows[0].id,
     tripId: rows[0].trip_id,
     productType: rows[0].product_type,
-    invoiceUrl: rows[0].invoice_url,
+    invoiceUrl: resolvePublicMediaUrl(rows[0].invoice_url),
     invoiceSource: rows[0].invoice_source,
     invoiceNumber: rows[0].invoice_number,
     totalQuantity: Number(rows[0].total_quantity || 0),
@@ -1798,6 +1815,8 @@ export const attachPurchaseLoadInvoice = async (req, res) => {
 
     await connection.beginTransaction();
 
+    const resolvedInvoiceUrl = resolvePublicMediaUrl(invoiceUrl);
+
     // 1. Promote load to PENDING with optional invoice
     await connection.query(
       `
@@ -1805,7 +1824,7 @@ export const attachPurchaseLoadInvoice = async (req, res) => {
       SET invoice_url = ?, invoice_source = ?, invoice_number = ?, status = 'PENDING'
       WHERE id = ?
       `,
-      [invoiceUrl, invoiceSource, invoiceNumber, loadId],
+      [resolvedInvoiceUrl, invoiceSource, invoiceNumber, loadId],
     );
 
     // 2. Move stock_transactions to waiting approval for this load
@@ -1816,7 +1835,7 @@ export const attachPurchaseLoadInvoice = async (req, res) => {
     return res.json({
       success: true,
       message: "Load submitted for approval successfully",
-      data: await getPurchaseLoadDetailData(connection, loadId),
+      data: await getPurchaseLoadDetailData(connection, loadId, req.user.agency_id),
     });
   } catch (error) {
     await connection.rollback();
@@ -1930,6 +1949,8 @@ export const submitPurchaseTrip = async (req, res) => {
       emptyLoadId,
       invoiceUrl = null,
     } = req.body || {};
+    const resolvedEndOdometerImageUrl = resolvePublicMediaUrl(endOdometerImageUrl);
+    const resolvedInvoiceUrl = resolvePublicMediaUrl(invoiceUrl);
     const parsedEndOdometer = Number(endOdometerReading);
     const parsedEmptyLoadId = emptyLoadId ? Number(emptyLoadId) : null;
 
@@ -1940,7 +1961,7 @@ export const submitPurchaseTrip = async (req, res) => {
       });
     }
 
-    if (!endOdometerImageUrl) {
+    if (!resolvedEndOdometerImageUrl) {
       return res.status(400).json({
         success: false,
         message: "endOdometerImageUrl is required",
@@ -2012,14 +2033,14 @@ export const submitPurchaseTrip = async (req, res) => {
       // Complete the empty cylinder load
       await connection.query(
         `UPDATE empty_cylinder_loads SET status = 'COMPLETED', completed_at = NOW(), invoice_url = COALESCE(?, invoice_url) WHERE id = ?`,
-        [invoiceUrl, parsedEmptyLoadId]
+        [resolvedInvoiceUrl, parsedEmptyLoadId]
       );
 
       const nextTripStatus = "COMPLETED"; // Empty trips complete immediately
       if (hasEndOdometerReading && hasEndOdometerImage) {
         await connection.query(
           `UPDATE purchase_trips SET status = ?, ended_at = CURRENT_TIMESTAMP, end_odometer_image_url = ?, end_odometer_reading = ? WHERE id = ?`,
-          [nextTripStatus, endOdometerImageUrl, parsedEndOdometer, tripId]
+          [nextTripStatus, resolvedEndOdometerImageUrl, parsedEndOdometer, tripId]
         );
       } else {
         await connection.query(
@@ -2086,7 +2107,7 @@ export const submitPurchaseTrip = async (req, res) => {
         SET status = ?, ended_at = CURRENT_TIMESTAMP, end_odometer_image_url = ?, end_odometer_reading = ?
         WHERE id = ?
         `,
-        [nextTripStatus, endOdometerImageUrl, parsedEndOdometer, tripId],
+        [nextTripStatus, resolvedEndOdometerImageUrl, parsedEndOdometer, tripId],
       );
     } else {
       await connection.query(
@@ -2134,6 +2155,8 @@ export const submitEmptyCylinderTrip = async (req, res) => {
       endOdometerReading,
       invoiceUrl = null,
     } = req.body || {};
+    const resolvedEndOdometerImageUrl = resolvePublicMediaUrl(endOdometerImageUrl);
+    const resolvedInvoiceUrl = resolvePublicMediaUrl(invoiceUrl);
     const parsedEndOdometer = Number(endOdometerReading);
 
     if (!tripId) {
@@ -2143,7 +2166,7 @@ export const submitEmptyCylinderTrip = async (req, res) => {
       });
     }
 
-    if (!endOdometerImageUrl) {
+    if (!resolvedEndOdometerImageUrl) {
       return res.status(400).json({
         success: false,
         message: "endOdometerImageUrl is required",
@@ -2226,7 +2249,7 @@ export const submitEmptyCylinderTrip = async (req, res) => {
         SET status = 'COMPLETED', ended_at = CURRENT_TIMESTAMP, end_odometer_image_url = ?, end_odometer_reading = ?
         WHERE id = ?
         `,
-        [endOdometerImageUrl, parsedEndOdometer, tripId]
+        [resolvedEndOdometerImageUrl, parsedEndOdometer, tripId]
       );
     } else {
       await connection.query(
@@ -2242,7 +2265,7 @@ export const submitEmptyCylinderTrip = async (req, res) => {
     const completion = await completeEmptyLoadInTransaction(
       connection,
       trip.empty_load_id,
-      invoiceUrl
+      resolvedInvoiceUrl
     );
 
     if (!completion.ok) {
@@ -2320,7 +2343,7 @@ export const getPurchaseExpenses = async (req, res) => {
         category: row.category,
         description: row.description,
         amount: Number(row.amount || 0),
-        billUrl: row.bill_url,
+        billUrl: resolvePublicMediaUrl(row.bill_url),
         status: row.status,
         createdAt: row.created_at,
       })),
@@ -2380,9 +2403,9 @@ export const syncPurchaseApprovalState = async (connection, loadId, agencyId) =>
     await connection.query(
       `
       UPDATE purchase_trips
-      SET status = 'APPROVED'
+      SET status = 'COMPLETED'
       WHERE id = ?
-        AND status IN ('WAITING_APPROVAL', 'COMPLETED')
+        AND status IN ('WAITING_APPROVAL', 'APPROVED', 'COMPLETED')
         AND ended_at IS NOT NULL
       `,
       [tripId],

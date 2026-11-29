@@ -1406,58 +1406,13 @@ export const checkOwnerJobAssignmentEmailAvailability = async (req, res) => {
       });
     }
 
-    const { existingUser, existingAgencyId, existingAgencyName, existingRoleLabel, isSameRole } = conflict;
-
-    if (isSameRole) {
-      if (existingAgencyId !== currentAgencyId) {
-        return res.status(200).json({
-          success: true,
-          available: false,
-          conflictType: "SAME_ROLE_ACROSS_AGENCIES",
-          message: `Email "${normalizedEmail}" is already registered as ${existingRoleLabel} in ${existingAgencyName} (Agency #${existingAgencyId}). A user cannot hold the same role across different agencies.`,
-          existingUser: {
-            id: Number(existingUser.id),
-            name: existingUser.name,
-            email: existingUser.email,
-            role: conflict.existingDisplayRole || conflict.existingSystemRole,
-            roleLabel: existingRoleLabel,
-            agencyId: existingAgencyId,
-            agencyName: existingAgencyName,
-          },
-        });
-      } else {
-        return res.status(200).json({
-          success: true,
-          available: false,
-          conflictType: "SAME_ROLE_SAME_AGENCY",
-          message: `Email "${normalizedEmail}" is already assigned to ${existingUser.name} as ${existingRoleLabel} in this agency.`,
-          existingUser: {
-            id: Number(existingUser.id),
-            name: existingUser.name,
-            email: existingUser.email,
-            role: conflict.existingDisplayRole || conflict.existingSystemRole,
-            roleLabel: existingRoleLabel,
-            agencyId: existingAgencyId,
-            agencyName: existingAgencyName,
-          },
-        });
-      }
-    }
-
     return res.status(200).json({
       success: true,
       available: false,
-      conflictType: "EMAIL_ALREADY_EXISTS",
-      message: `Email "${normalizedEmail}" is already in use by ${existingUser.name} (${existingRoleLabel}) in ${existingAgencyName}.`,
-      existingUser: {
-        id: Number(existingUser.id),
-        name: existingUser.name,
-        email: existingUser.email,
-        role: conflict.existingDisplayRole || conflict.existingSystemRole,
-        roleLabel: existingRoleLabel,
-        agencyId: existingAgencyId,
-        agencyName: existingAgencyName,
-      },
+      conflictType: conflict.isSameRole
+        ? (conflict.existingAgencyId !== currentAgencyId ? "SAME_ROLE_ACROSS_AGENCIES" : "SAME_ROLE_SAME_AGENCY")
+        : "EMAIL_ALREADY_EXISTS",
+      message: `Email "${normalizedEmail}" is already in use.`,
     });
   } catch (error) {
     console.error("checkOwnerJobAssignmentEmailAvailability error:", error);
@@ -1555,31 +1510,9 @@ export const createOwnerJobAssignmentUser = async (req, res) => {
     );
 
     if (emailConflict) {
-      const {
-        existingUser,
-        existingAgencyId,
-        existingAgencyName,
-        existingRoleLabel,
-        isSameRole,
-      } = emailConflict;
-
-      if (isSameRole) {
-        if (existingAgencyId !== Number(req.user.agency_id)) {
-          return res.status(400).json({
-            success: false,
-            message: `Email "${normalizedEmail}" is already registered as ${existingRoleLabel} in ${existingAgencyName} (Agency #${existingAgencyId}). A user cannot hold the same role across different agencies.`,
-          });
-        } else {
-          return res.status(400).json({
-            success: false,
-            message: `Email "${normalizedEmail}" is already assigned to ${existingUser.name} as ${existingRoleLabel} in your agency.`,
-          });
-        }
-      }
-
       return res.status(400).json({
         success: false,
-        message: `Email "${normalizedEmail}" is already in use by ${existingUser.name} (${existingRoleLabel}) in ${existingAgencyName}.`,
+        message: `Email "${normalizedEmail}" is already in use.`,
       });
     }
 
@@ -1861,31 +1794,9 @@ export const updateOwnerJobAssignmentUser = async (req, res) => {
       );
 
       if (emailConflict) {
-        const {
-          existingUser,
-          existingAgencyId,
-          existingAgencyName,
-          existingRoleLabel,
-          isSameRole,
-        } = emailConflict;
-
-        if (isSameRole) {
-          if (existingAgencyId !== Number(req.user.agency_id)) {
-            return res.status(400).json({
-              success: false,
-              message: `Email "${normalizedEmail}" is already registered as ${existingRoleLabel} in ${existingAgencyName} (Agency #${existingAgencyId}). A user cannot hold the same role across different agencies.`,
-            });
-          } else {
-            return res.status(400).json({
-              success: false,
-              message: `Email "${normalizedEmail}" is already assigned to ${existingUser.name} as ${existingRoleLabel} in your agency.`,
-            });
-          }
-        }
-
         return res.status(400).json({
           success: false,
-          message: `Email "${normalizedEmail}" is already in use by ${existingUser.name} (${existingRoleLabel}) in ${existingAgencyName}.`,
+          message: `Email "${normalizedEmail}" is already in use.`,
         });
       }
     }

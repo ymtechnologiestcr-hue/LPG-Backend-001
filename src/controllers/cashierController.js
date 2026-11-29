@@ -3,6 +3,8 @@ import {
   getAgencyProductFilterParams,
   getAgencyProductSqlFilter,
 } from "../utils/agencyStockScope.js";
+import { syncTodaySnapshotWithLiveStock } from "../utils/stockLedger.js";
+import { resolvePublicMediaUrl } from "../utils/mediaUrl.js";
 
 const cashierDayLog = {
   opening: null,
@@ -153,7 +155,8 @@ const getLastClosingAt = async (connection, agency_id) => {
 };
 
 // Checks whether the cashier day is currently OPEN:
-// A day is open if started_at is more recent than closed_at (or if it was started and never closed).
+// A day is open only if the latest Start Day is strictly newer than the latest Close Day
+// (or if a day was started and never closed).
 const isCashierDayOpen = async (connection, agency_id) => {
   const [closeAt, openAt] = await Promise.all([
     getLastClosingAt(connection, agency_id),
@@ -161,7 +164,40 @@ const isCashierDayOpen = async (connection, agency_id) => {
   ]);
   if (!openAt) return false;
   if (!closeAt) return true;
-  return new Date(openAt).getTime() >= new Date(closeAt).getTime();
+  return new Date(openAt).getTime() > new Date(closeAt).getTime();
+};
+
+const getLatestOpeningRecord = async (connection, agency_id) => {
+  await ensureCashierOpeningsTable(connection);
+  const [rows] = await connection.query(
+    `SELECT id, opening_amount, denominations, started_at
+     FROM cashier_openings
+     WHERE agency_id = ?
+     ORDER BY id DESC
+     LIMIT 1`,
+    [agency_id]
+  );
+  if (!rows.length) return null;
+
+  let parsedDenominations = [];
+  try {
+    parsedDenominations =
+      typeof rows[0].denominations === "string"
+        ? JSON.parse(rows[0].denominations)
+        : rows[0].denominations || [];
+  } catch {
+    parsedDenominations = [];
+  }
+
+  return {
+    openingId: rows[0].id,
+    totalAmount: Number(rows[0].opening_amount || 0),
+    denominations: parsedDenominations,
+    startedAt: rows[0].started_at
+      ? new Date(rows[0].started_at).toLocaleString("en-IN", { hour12: true })
+      : null,
+    startedAtIso: rows[0].started_at || null,
+  };
 };
 
 // Persists each "Start Day" so the running-day window can be anchored at the
@@ -221,7 +257,7 @@ const getCurrentDayOpeningBalance = async (connection, agency_id) => {
   if (!openRows.length) return 0;
   const openAt = openRows[0].started_at;
   const dayIsOpen =
-    !closeAt || new Date(openAt).getTime() >= new Date(closeAt).getTime();
+    !closeAt || new Date(openAt).getTime() > new Date(closeAt).getTime();
   return dayIsOpen ? Number(openRows[0].opening_amount || 0) : 0;
 };
 
@@ -714,6 +750,12 @@ const consumeStockForCashierSale = async (
     );
 
     remaining -= deductQty;
+  }
+
+  try {
+    await syncTodaySnapshotWithLiveStock(connection, agencyId, Number(productId), sourceStockAreaId);
+  } catch (e) {
+    console.warn("Could not sync snapshot in consumeStockForCashierSale:", e.message);
   }
 
   return sourceStockAreaId;
@@ -2653,7 +2695,11 @@ export const getLastClosingBalance = async (req, res) => {
   const connection = await db.getConnection();
 
   try {
-    const latest = await getLatestClosing(connection, req.user.agency_id);
+    const [latest, dayIsOpen, latestOpening] = await Promise.all([
+      getLatestClosing(connection, req.user.agency_id),
+      isCashierDayOpen(connection, req.user.agency_id),
+      getLatestOpeningRecord(connection, req.user.agency_id),
+    ]);
 
     return res.status(200).json({
       success: true,
@@ -2666,6 +2712,8 @@ export const getLastClosingBalance = async (req, res) => {
       petty_cash: latest?.pettyCash ?? 0,
       pettyCash: latest?.pettyCash ?? 0,
       hasPrevious: latest !== null,
+      isDayStarted: dayIsOpen,
+      activeOpening: dayIsOpen ? latestOpening : null,
     });
   } catch (error) {
     console.error("getLastClosingBalance error:", error);
@@ -2732,26 +2780,70 @@ export const startCashierDay = async (req, res) => {
   const connection = await db.getConnection();
 
   try {
+    await ensureCashierClosingColumns(connection);
+    await ensureCashierOpeningsTable(connection);
+
+    await connection.beginTransaction();
+
+    // Serialize Start Day checks per agency so double-clicks / concurrent requests
+    // cannot open two overlapping cashier sessions before one is closed.
+    await connection.query(
+      `SELECT id FROM agencies WHERE id = ? FOR UPDATE`,
+      [req.user.agency_id],
+    );
+
+    const alreadyOpen = await isCashierDayOpen(connection, req.user.agency_id);
+    if (alreadyOpen) {
+      const activeOpening = await getLatestOpeningRecord(
+        connection,
+        req.user.agency_id,
+      );
+      await connection.rollback();
+      return res.status(409).json({
+        success: false,
+        code: "DAY_ALREADY_STARTED",
+        message:
+          "Cashier day is already started. End the current day before starting again.",
+        isDayStarted: true,
+        activeOpening,
+      });
+    }
+
     const latest = await getLatestClosing(connection, req.user.agency_id);
     const expectedOpening = latest !== null ? Number(latest.pettyCash || 0) : null;
 
     if (expectedOpening !== null && expectedOpening > 0 && Number(totalAmount) !== expectedOpening) {
+      await connection.rollback();
       return res.status(400).json({
         success: false,
         message: `Opening balance must match retained in-office cash of ₹${expectedOpening.toLocaleString("en-IN")}`,
       });
     }
 
+    // Ensure started_at is strictly greater than the latest close timestamp even
+    // if closed and re-opened within the same calendar second.
+    const lastCloseAt = latest?.closedAt ? new Date(latest.closedAt) : null;
+    const minStartDate =
+      lastCloseAt && !Number.isNaN(lastCloseAt.getTime())
+        ? new Date(Math.max(Date.now(), lastCloseAt.getTime() + 1000))
+        : new Date();
+
     // Persist the Start Day so the running-day window anchors here: cash in/out
     // reset to 0 and only the opening balance carries into the new day.
-    await ensureCashierOpeningsTable(connection);
     const [result] = await connection.execute(
-      `INSERT INTO cashier_openings (opening_amount, denominations, agency_id) VALUES (?, ?, ?)`,
-      [Number(totalAmount) || 0, JSON.stringify(denominations), req.user.agency_id],
+      `INSERT INTO cashier_openings (opening_amount, denominations, started_at, agency_id) VALUES (?, ?, ?, ?)`,
+      [
+        Number(totalAmount) || 0,
+        JSON.stringify(denominations),
+        minStartDate,
+        req.user.agency_id,
+      ],
     );
 
+    await connection.commit();
+
     cashierDayLog.opening = {
-      startedAt: new Date().toLocaleString("en-IN", { hour12: true }),
+      startedAt: minStartDate.toLocaleString("en-IN", { hour12: true }),
       totalAmount,
       denominations,
       openingId: result.insertId,
@@ -2760,10 +2852,16 @@ export const startCashierDay = async (req, res) => {
     return res.status(200).json({
       success: true,
       message: "Cashier day started successfully",
+      isDayStarted: true,
       opening: cashierDayLog.opening,
       lastClosingBalance: expectedOpening ?? 0,
     });
   } catch (error) {
+    try {
+      await connection.rollback();
+    } catch {
+      // Ignore rollback errors if transaction was not active.
+    }
     console.error("startCashierDay error:", error);
     return res.status(500).json({
       success: false,
@@ -3303,12 +3401,13 @@ export const recordOfficeExpense = async (req, res) => {
       category,
       amount,
       description,
-      bill_url: billUrl,
+      bill_url: rawBillUrl,
       payment_mode: rawPaymentMode,
       payment_method: rawPaymentMethod,
       transaction_id: rawTransactionId,
       payment_reference: rawPaymentReference,
     } = req.body;
+    const billUrl = resolvePublicMediaUrl(rawBillUrl);
     const rawAdminId = req.user?.id;
 
     if (!rawAdminId && !req.user?.agency_id) {
@@ -3621,7 +3720,7 @@ export const getCashOutExpenseRequests = async (req, res) => {
         category: row.category,
         description: row.description,
         amount: Number(row.amount || 0),
-        billUrl: row.bill_url,
+        billUrl: resolvePublicMediaUrl(row.bill_url),
         status: row.status,
         createdAt: row.created_at,
         createdByName: row.created_by_name,
@@ -3630,8 +3729,8 @@ export const getCashOutExpenseRequests = async (req, res) => {
         endOdometerReading: row.end_odometer_reading
           ? Number(row.end_odometer_reading)
           : null,
-        startOdometerImageUrl: row.odometer_image_url,
-        endOdometerImageUrl: row.end_odometer_image_url,
+        startOdometerImageUrl: resolvePublicMediaUrl(row.odometer_image_url),
+        endOdometerImageUrl: resolvePublicMediaUrl(row.end_odometer_image_url),
         tripStartedAt: row.started_at,
         tripEndedAt: row.ended_at,
       })),
@@ -4564,12 +4663,41 @@ export const getCashFlowEntriesByDate = async (req, res) => {
       date, req.user.agency_id
     ];
     const [entries] = await connection.query(query, params);
+    const orderedEntries = entries.sort((left, right) => {
+      const timeDifference =
+        new Date(left.timestamp).getTime() - new Date(right.timestamp).getTime();
+      if (timeDifference !== 0) return timeDifference;
+
+      const directionDifference = String(left.direction).localeCompare(
+        String(right.direction),
+      );
+      if (directionDifference !== 0) return directionDifference;
+
+      const typeDifference = String(left.type).localeCompare(String(right.type));
+      if (typeDifference !== 0) return typeDifference;
+
+      return Number(left.reference_id || 0) - Number(right.reference_id || 0);
+    });
+
+    const referenceCounters = { IN: 0, OUT: 0 };
+    const entriesWithDisplayReferences = orderedEntries.map((entry) => {
+      const direction = entry.direction === "OUT" ? "OUT" : "IN";
+      referenceCounters[direction] += 1;
+      const prefix = direction === "IN" ? "CI" : "CO";
+
+      return {
+        ...entry,
+        display_reference: `${prefix}-${String(
+          referenceCounters[direction],
+        ).padStart(4, "0")}`,
+      };
+    });
 
     return res.status(200).json({
       success: true,
       date,
       summary,
-      entries,
+      entries: entriesWithDisplayReferences,
     });
   } catch (error) {
     console.error("getCashFlowEntriesByDate error:", error);

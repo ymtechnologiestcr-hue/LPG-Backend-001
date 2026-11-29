@@ -5,6 +5,7 @@ import {
   getAgencyProductSqlFilter,
   resolveOrCreateAgencyStockAreaId,
 } from "../utils/agencyStockScope.js";
+import { syncTodaySnapshotWithLiveStock } from "../utils/stockLedger.js";
 
 const getBatchNo = (saleId) => `B-${saleId}`;
 const toNumber = (value) => Number(value || 0);
@@ -266,6 +267,11 @@ const restoreStockForBooking = async (connection, productId, quantity, agencyId 
       `,
       [qty, rows[0].id],
     );
+    try {
+      await syncTodaySnapshotWithLiveStock(connection, effectiveAgencyId, Number(productId));
+    } catch (e) {
+      console.warn("Could not sync snapshot in restoreStockForBooking:", e.message);
+    }
     return;
   }
 
@@ -289,6 +295,11 @@ const restoreStockForBooking = async (connection, productId, quantity, agencyId 
     `,
     [Number(productId), stockAreaId, qty, effectiveAgencyId],
   );
+  try {
+    await syncTodaySnapshotWithLiveStock(connection, effectiveAgencyId, Number(productId), stockAreaId);
+  } catch (e) {
+    console.warn("Could not sync snapshot in restoreStockForBooking insert:", e.message);
+  }
 };
 
 const addEmptyStockToGodown = async (connection, productId, qty, agencyId = 1) => {
@@ -322,6 +333,11 @@ const addEmptyStockToGodown = async (connection, productId, qty, agencyId = 1) =
       `,
       [quantity, rows[0].id],
     );
+    try {
+      await syncTodaySnapshotWithLiveStock(connection, effectiveAgencyId, Number(productId));
+    } catch (e) {
+      console.warn("Could not sync snapshot in addEmptyStockToGodown:", e.message);
+    }
     return;
   }
 
@@ -340,6 +356,11 @@ const addEmptyStockToGodown = async (connection, productId, qty, agencyId = 1) =
     `,
     [Number(productId), quantity, effectiveAgencyId],
   );
+  try {
+    await syncTodaySnapshotWithLiveStock(connection, effectiveAgencyId, Number(productId));
+  } catch (e) {
+    console.warn("Could not sync snapshot in addEmptyStockToGodown insert:", e.message);
+  }
 };
 
 export const getDriverDashboard = async (req, res) => {
@@ -2159,7 +2180,7 @@ export const getDriverCollectionSummary = async (req, res) => {
       });
     }
 
-    const [rows] = await db.execute(
+    const [periodRows] = await db.execute(
       `
       SELECT
         sh.id,
@@ -2175,17 +2196,60 @@ export const getDriverCollectionSummary = async (req, res) => {
       INNER JOIN sales s ON s.id = sh.sale_id
       LEFT JOIN users u ON u.id = s.customer_id
       WHERE sh.driver_id = ?
-        AND (
-          DATE(sh.created_at) BETWEEN ? AND ?
-          OR (DATE(sh.created_at) < ? AND sh.status IN ('ASSIGNED', 'PENDING'))
-        )
+        AND DATE(sh.created_at) BETWEEN ? AND ?
       ORDER BY sh.created_at ASC
       `,
-      [driverId, startDate, endDate, startDate],
+      [driverId, startDate, endDate],
     );
 
-    const buildGroup = (method, status) => {
-      const items = rows.filter(
+    const [unsettledRows] = await db.execute(
+      `
+      SELECT
+        sh.id,
+        sh.sale_id,
+        sh.payment_id,
+        sh.method,
+        s.payment_method AS original_method,
+        sh.amount,
+        sh.status,
+        sh.created_at,
+        u.name AS customer_name
+      FROM settlement_history sh
+      INNER JOIN sales s ON s.id = sh.sale_id
+      LEFT JOIN users u ON u.id = s.customer_id
+      WHERE sh.driver_id = ?
+        AND sh.status = 'ASSIGNED'
+        AND DATE(sh.created_at) <= CURDATE()
+      ORDER BY sh.created_at ASC
+      `,
+      [driverId],
+    );
+
+    const [cashierPendingRows] = await db.execute(
+      `
+      SELECT
+        sh.id,
+        sh.sale_id,
+        sh.payment_id,
+        sh.method,
+        s.payment_method AS original_method,
+        sh.amount,
+        sh.status,
+        sh.created_at,
+        u.name AS customer_name
+      FROM settlement_history sh
+      INNER JOIN sales s ON s.id = sh.sale_id
+      LEFT JOIN users u ON u.id = s.customer_id
+      WHERE sh.driver_id = ?
+        AND sh.status = 'PENDING'
+        AND DATE(sh.created_at) <= CURDATE()
+      ORDER BY sh.created_at ASC
+      `,
+      [driverId],
+    );
+
+    const buildGroup = (sourceRows, method, status) => {
+      const items = sourceRows.filter(
         (item) => item.method === method && item.status === status,
       );
 
@@ -2226,28 +2290,39 @@ export const getDriverCollectionSummary = async (req, res) => {
       };
     };
 
-    const cashAssigned = buildGroup("CASH", "ASSIGNED");
-    const cashPending = buildGroup("CASH", "PENDING");
-    const cashSettled = buildGroup("CASH", "SETTLED");
-    const upiAssigned = buildGroup("UPI", "ASSIGNED");
-    const upiPending = buildGroup("UPI", "PENDING");
-    const upiSettled = buildGroup("UPI", "SETTLED");
-    const onlineSettled = buildGroup("ONLINE", "SETTLED");
-    const totalUpiPending = buildGroup("TOTAL_UPI", "PENDING");
+    const cashAssigned = buildGroup(unsettledRows, "CASH", "ASSIGNED");
+    const cashPending = buildGroup(cashierPendingRows, "CASH", "PENDING");
+    const cashSettled = buildGroup(periodRows, "CASH", "SETTLED");
+    const upiAssigned = buildGroup(unsettledRows, "UPI", "ASSIGNED");
+    const upiPending = buildGroup(cashierPendingRows, "UPI", "PENDING");
+    const upiSettled = buildGroup(periodRows, "UPI", "SETTLED");
+    const onlineAssigned = buildGroup(unsettledRows, "ONLINE", "ASSIGNED");
+    const onlinePending = buildGroup(cashierPendingRows, "ONLINE", "PENDING");
+    const onlineSettled = buildGroup(periodRows, "ONLINE", "SETTLED");
+    const totalUpiPending = buildGroup(cashierPendingRows, "TOTAL_UPI", "PENDING");
 
     // cashCollected / upiCollected = total collected based on the ORIGINAL sale method (invariant)
-    const cashCollected = rows
+    const cashCollected = periodRows
       .filter((r) => r.original_method === "CASH")
       .reduce((sum, r) => sum + Number(r.amount || 0), 0);
 
-    const upiCollected = rows
-      .filter((r) => ["UPI", "ONLINE"].includes(r.original_method))
+    const upiCollected = periodRows
+      .filter((r) => r.original_method === "UPI")
+      .reduce((sum, r) => sum + Number(r.amount || 0), 0);
+
+    const onlineCollected = periodRows
+      .filter((r) => ["ONLINE", "CARD"].includes(r.original_method))
       .reduce((sum, r) => sum + Number(r.amount || 0), 0);
 
     const totalSettled = cashSettled.amount + upiSettled.amount + onlineSettled.amount;
-
-    const cashTotal = cashCollected;
-    const upiTotal = upiCollected;
+    const totalUnsettled = unsettledRows.reduce(
+      (sum, row) => sum + Number(row.amount || 0),
+      0,
+    );
+    const totalPending = cashierPendingRows.reduce(
+      (sum, row) => sum + Number(row.amount || 0),
+      0,
+    );
 
     const [deliveredRows] = await db.execute(
       `
@@ -2263,13 +2338,13 @@ export const getDriverCollectionSummary = async (req, res) => {
 
     const totalDeliveries = Number(deliveredRows[0].delivered);
 
-    const carriedForward = rows
-      .filter(
-        (r) =>
-          toIsoDateString(r.created_at) < startDate &&
-          ["ASSIGNED", "PENDING"].includes(r.status),
-      )
-      .reduce((sum, r) => sum + Number(r.amount || 0), 0);
+    const carriedForward = unsettledRows
+      .filter((row) => toIsoDateString(row.created_at) < startDate)
+      .reduce((sum, row) => sum + Number(row.amount || 0), 0);
+
+    const cashierPendingCarryForward = cashierPendingRows
+      .filter((row) => toIsoDateString(row.created_at) < startDate)
+      .reduce((sum, row) => sum + Number(row.amount || 0), 0);
 
     return res.status(200).json({
       success: true,
@@ -2278,10 +2353,14 @@ export const getDriverCollectionSummary = async (req, res) => {
         summary: {
           cashCollected,
           upiCollected,
-          totalCollected: cashTotal + upiTotal,
+          onlineCollected,
+          totalCollected: cashCollected + upiCollected + onlineCollected,
           totalDeliveries,
           totalSettled,
           carriedForward,
+          cashierPendingCarryForward,
+          totalUnsettled,
+          totalPending,
         },
         settlements: {
           cashAssigned,
@@ -2290,6 +2369,9 @@ export const getDriverCollectionSummary = async (req, res) => {
           upiAssigned,
           upiPending,
           upiSettled,
+          onlineAssigned,
+          onlinePending,
+          onlineSettled,
           totalUpiPending,
         },
       },

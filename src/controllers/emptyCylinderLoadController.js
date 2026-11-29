@@ -1,4 +1,5 @@
 import db from "../config/db.js";
+import { resolvePublicMediaUrl } from "../utils/mediaUrl.js";
 
 const DEFAULT_STOCK_AREA_ID = 1;
 
@@ -631,7 +632,7 @@ export const getEmptyCylinderLoads = async (req, res) => {
         status: row.status,
         statusLabel: mapLoadStatusLabel(row.status),
         rejectReason: row.reject_reason || null,
-        invoiceUrl: row.invoice_url || null,
+        invoiceUrl: resolvePublicMediaUrl(row.invoice_url),
         dispatchedAt: row.dispatched_at,
         acceptedAt: row.accepted_at,
         completedAt: row.completed_at,
@@ -754,7 +755,7 @@ export const getEmptyCylinderLoadDetail = async (req, res) => {
         status: load.status,
         statusLabel: mapLoadStatusLabel(load.status),
         rejectReason: load.reject_reason || null,
-        invoiceUrl: load.invoice_url || null,
+        invoiceUrl: resolvePublicMediaUrl(load.invoice_url),
         dispatchedAt: load.dispatched_at,
         acceptedAt: load.accepted_at,
         completedAt: load.completed_at,
@@ -986,13 +987,15 @@ export const completeEmptyLoadInTransaction = async (
     };
   }
 
+  const resolvedInvoiceUrl = resolvePublicMediaUrl(invoiceUrl);
+
   await connection.execute(
     `
     UPDATE empty_cylinder_loads
     SET status = 'COMPLETED', completed_at = NOW(), invoice_url = COALESCE(?, invoice_url)
     WHERE id = ?
     `,
-    [invoiceUrl, Number(loadId)]
+    [resolvedInvoiceUrl, Number(loadId)]
   );
 
   return { ok: true };
@@ -1006,7 +1009,7 @@ export const completeEmptyCylinderLoad = async (req, res) => {
 
   try {
     const loadId = Number(req.params.loadId);
-    const invoiceUrl = req.body?.invoiceUrl ? String(req.body.invoiceUrl) : null;
+    const invoiceUrl = resolvePublicMediaUrl(req.body?.invoiceUrl);
 
     if (!loadId || Number.isNaN(loadId)) {
       return res.status(400).json({

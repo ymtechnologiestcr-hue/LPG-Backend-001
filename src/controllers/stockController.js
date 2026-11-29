@@ -1,5 +1,5 @@
 import db from "../config/db.js";
-import { ensureDailyStockSnapshot } from "../utils/stockLedger.js";
+import { ensureDailyStockSnapshot, syncTodaySnapshotWithLiveStock } from "../utils/stockLedger.js";
 import {
   ensureAgencyOwnedProductId,
   getAgencyProductFilterParams,
@@ -108,18 +108,48 @@ export const getStockDashboard = async (req, res) => {
     const agencyProductFilter = getAgencyProductSqlFilter("p");
     const agencyProductParams = getAgencyProductFilterParams(agencyId);
 
-    const [summaryRows] = await connection.query(
-      `
+    const isLiveRange = !endDate || endDate >= today;
+    const summaryQuery = isLiveRange
+      ? `
       SELECT
-        COALESCE(SUM(CASE WHEN p.type = 'DOMESTIC' THEN COALESCE(stk.opening, 0) ELSE 0 END), 0) AS domestic,
-        COALESCE(SUM(CASE WHEN p.type = 'COMMERCIAL' THEN COALESCE(stk.opening, 0) ELSE 0 END), 0) AS commercial,
-        COALESCE(SUM(CASE WHEN LOWER(CONCAT_WS(' ', p.name, c.name)) LIKE '%5kg%' THEN COALESCE(stk.opening, 0) ELSE 0 END), 0) AS fiveKg
+        COALESCE(SUM(CASE WHEN p.type = 'DOMESTIC' THEN COALESCE(stk_live.qty, 0) ELSE 0 END), 0) AS domestic,
+        COALESCE(SUM(CASE WHEN p.type = 'COMMERCIAL' THEN COALESCE(stk_live.qty, 0) ELSE 0 END), 0) AS commercial,
+        COALESCE(SUM(CASE WHEN LOWER(CONCAT_WS(' ', p.name, c.name)) LIKE '%5kg%' THEN COALESCE(stk_live.qty, 0) ELSE 0 END), 0) AS fiveKg,
+        COALESCE(SUM(CASE WHEN p.type = 'DOMESTIC' THEN COALESCE(stk_live.empty_qty, 0) ELSE 0 END), 0) AS emptyDomestic,
+        COALESCE(SUM(CASE WHEN p.type = 'COMMERCIAL' THEN COALESCE(stk_live.empty_qty, 0) ELSE 0 END), 0) AS emptyCommercial,
+        COALESCE(SUM(COALESCE(stk_live.defective_qty, 0)), 0) AS defective
+      FROM products p
+      LEFT JOIN categories c ON c.id = p.category_id
+      LEFT JOIN (
+        SELECT
+          s.product_id,
+          COALESCE(SUM(COALESCE(s.quantity, 0)), 0) AS qty,
+          COALESCE(SUM(COALESCE(s.empty_quantity, 0)), 0) AS empty_qty,
+          COALESCE(SUM(COALESCE(s.defective_quantity, 0)), 0) AS defective_qty
+        FROM stock s
+        ${stockSubAreaFilter}
+        GROUP BY s.product_id
+      ) stk_live ON stk_live.product_id = p.id
+      WHERE ${agencyProductFilter}
+      ${productSearchFilter}
+      ${stockAreaProductFilter}
+      `
+      : `
+      SELECT
+        COALESCE(SUM(CASE WHEN p.type = 'DOMESTIC' THEN COALESCE(stk.closing_stock, 0) ELSE 0 END), 0) AS domestic,
+        COALESCE(SUM(CASE WHEN p.type = 'COMMERCIAL' THEN COALESCE(stk.closing_stock, 0) ELSE 0 END), 0) AS commercial,
+        COALESCE(SUM(CASE WHEN LOWER(CONCAT_WS(' ', p.name, c.name)) LIKE '%5kg%' THEN COALESCE(stk.closing_stock, 0) ELSE 0 END), 0) AS fiveKg,
+        COALESCE(SUM(CASE WHEN p.type = 'DOMESTIC' THEN COALESCE(stk.empty_closing, 0) ELSE 0 END), 0) AS emptyDomestic,
+        COALESCE(SUM(CASE WHEN p.type = 'COMMERCIAL' THEN COALESCE(stk.empty_closing, 0) ELSE 0 END), 0) AS emptyCommercial,
+        COALESCE(SUM(COALESCE(stk.defective_qty, 0)), 0) AS defective
       FROM products p
       LEFT JOIN categories c ON c.id = p.category_id
       LEFT JOIN (
         SELECT
           dss.product_id,
-          COALESCE(SUM(dss.opening_stock), 0) AS opening
+          COALESCE(SUM(dss.closing_stock), 0) AS closing_stock,
+          COALESCE(SUM(dss.empty_closing), 0) AS empty_closing,
+          COALESCE(SUM(dss.defective_qty), 0) AS defective_qty
         FROM daily_stock_snapshots dss
         WHERE dss.snapshot_date = ?
           ${snapshotAreaFilter}
@@ -128,15 +158,24 @@ export const getStockDashboard = async (req, res) => {
       WHERE ${agencyProductFilter}
       ${productSearchFilter}
       ${stockAreaProductFilter}
-      `,
-      [
-        startDate,
-        ...snapshotAreaParams,
-        ...agencyProductParams,
-        ...productSearchParams,
-        ...stockAreaProductParams,
-      ]
-    );
+      `;
+
+    const summaryParams = isLiveRange
+      ? [
+          ...stockSubAreaParams,
+          ...agencyProductParams,
+          ...productSearchParams,
+          ...stockAreaProductParams,
+        ]
+      : [
+          endDate,
+          ...snapshotAreaParams,
+          ...agencyProductParams,
+          ...productSearchParams,
+          ...stockAreaProductParams,
+        ];
+
+    const [summaryRows] = await connection.query(summaryQuery, summaryParams);
 
     const [countRows] = await connection.query(
       `
@@ -180,15 +219,15 @@ export const getStockDashboard = async (req, res) => {
         COALESCE(pur.purchase, 0) AS purchase,
         COALESCE(pr.purchaseReturn, 0) AS purchaseReturn,
         COALESCE(def.defective, 0) AS defective,
+        COALESCE(stk_live.liveGodownQty, 0) AS liveGodownQty,
+        COALESCE(stk_live.systemQty, 0) AS liveSystemQty,
         COALESCE(stk_live.emptyQty, 0) AS liveEmptyQty,
         COALESCE(stk_live.systemEmptyQty, 0) AS liveSystemEmptyQty,
+        COALESCE(stk_live.liveDefectiveQty, 0) AS liveDefectiveQty,
         COALESCE(empties.collected, 0) AS collectedEmpties,
         COALESCE(ret.returned, 0) AS returnedEmpties,
-        (
-          COALESCE(stk_live.emptyQty, 0) +
-          GREATEST(COALESCE(empties.collected, 0) - COALESCE(ret.returned, 0), 0)
-        ) AS emptyCylinders,
-        COALESCE(stk.system_opening, stk_live.systemQty, 0) AS systemStock
+        COALESCE(stk_live.emptyQty, 0) AS emptyCylinders,
+        COALESCE(stk_live.systemQty, stk.system_opening, 0) AS systemStock
 
       FROM products p
       LEFT JOIN categories c ON c.id = p.category_id
@@ -217,7 +256,8 @@ export const getStockDashboard = async (req, res) => {
           COALESCE(SUM(COALESCE(s.quantity, 0)), 0) AS liveGodownQty,
           COALESCE(SUM(COALESCE(s.system_quantity, 0)), 0) AS systemQty,
           COALESCE(SUM(COALESCE(s.empty_quantity, 0)), 0) AS emptyQty,
-          COALESCE(SUM(COALESCE(s.system_empty_quantity, 0)), 0) AS systemEmptyQty
+          COALESCE(SUM(COALESCE(s.system_empty_quantity, 0)), 0) AS systemEmptyQty,
+          COALESCE(SUM(COALESCE(s.defective_quantity, 0)), 0) AS liveDefectiveQty
         FROM stock s
         ${stockSubAreaFilter}
         GROUP BY s.product_id
@@ -464,27 +504,19 @@ export const getStockDashboard = async (req, res) => {
       note: row.note || null,
     }));
 
-    // If viewing the current day, sync live purchases, sales, and closing stock into daily_stock_snapshots
+    // If viewing the current day, sync live purchases, sales, and canonical live closing stock into daily_stock_snapshots
     if (startDate === today && startDate === endDate) {
       for (const row of detailsRows) {
-        const pOpening = Number(row.opening || 0);
         const pPurchase = Number(row.purchase || 0);
         const pSales = Number(row.sales || 0);
         const pSysSales = Number(row.systemSales || 0);
         const pSalesReturn = Number(row.salesReturn || 0);
         const pPurchaseReturn = Number(row.purchaseReturn || 0);
-        const pDefective = Number(row.defective || 0);
-        const pClosing = pOpening + pPurchase - pSales;
-        const pSysOpening = Number(row.system_opening != null ? row.system_opening : row.systemStock || 0);
-        const pSysClosing = pSysOpening + pPurchase - pSysSales;
-
-        const pLiveEmptyQty = Number(row.liveEmptyQty != null ? row.liveEmptyQty : row.emptyQty || 0);
-        const pCollectedEmpties = Number(row.collectedEmpties || 0);
-        const pReturnedEmpties = Number(row.returnedEmpties || 0);
-        const pEmptyPhysical = pLiveEmptyQty + Math.max(pCollectedEmpties - pReturnedEmpties, 0);
-
-        const pLiveSystemEmptyQty = Number(row.liveSystemEmptyQty != null ? row.liveSystemEmptyQty : row.systemEmptyQty || 0);
-        const pEmptyStock = pLiveSystemEmptyQty > 0 ? pLiveSystemEmptyQty : (pCollectedEmpties > 0 ? pCollectedEmpties : 0);
+        const pDefective = Math.max(Number(row.liveDefectiveQty ?? row.defective ?? 0), 0);
+        const pClosing = Math.max(Number(row.liveGodownQty || 0), 0);
+        const pSysClosing = Math.max(Number(row.liveSystemQty || 0), 0);
+        const pEmptyPhysical = Math.max(Number(row.liveEmptyQty || 0), 0);
+        const pEmptyStock = Math.max(Number(row.liveSystemEmptyQty || 0), 0);
 
         if (stockAreaId) {
           await connection.query(
@@ -521,15 +553,10 @@ export const getStockDashboard = async (req, res) => {
           );
         } else {
           const [snapshots] = await connection.query(
-            `SELECT id, opening_stock, system_opening FROM daily_stock_snapshots WHERE agency_id = ? AND product_id = ? AND snapshot_date = CURDATE()`,
+            `SELECT id FROM daily_stock_snapshots WHERE agency_id = ? AND product_id = ? AND snapshot_date = CURDATE() ORDER BY id ASC`,
             [req.user.agency_id, row.product_id]
           );
-          for (const ps of snapshots) {
-            const snapOpen = Number(ps.opening_stock || 0);
-            const snapSysOpen = Number(ps.system_opening || 0);
-            const snapClosing = snapOpen + pPurchase - pSales;
-            const snapSysClosing = snapSysOpen + pPurchase - pSysSales;
-
+          if (snapshots.length === 1) {
             await connection.query(
               `
               UPDATE daily_stock_snapshots
@@ -553,13 +580,38 @@ export const getStockDashboard = async (req, res) => {
                 pSalesReturn,
                 pPurchaseReturn,
                 pDefective,
-                snapClosing,
-                snapSysClosing,
+                pClosing,
+                pSysClosing,
                 pEmptyPhysical,
                 pEmptyStock,
-                ps.id,
+                snapshots[0].id,
               ]
             );
+          } else if (snapshots.length > 1) {
+            await connection.query(
+              `
+              UPDATE daily_stock_snapshots
+              SET purchase_qty = ?,
+                  sales_qty = ?,
+                  system_sales_qty = ?,
+                  sales_return_qty = ?,
+                  purchase_return_qty = ?,
+                  defective_qty = ?,
+                  updated_at = NOW()
+              WHERE agency_id = ? AND product_id = ? AND snapshot_date = CURDATE()
+              `,
+              [
+                pPurchase,
+                pSales,
+                pSysSales,
+                pSalesReturn,
+                pPurchaseReturn,
+                pDefective,
+                req.user.agency_id,
+                row.product_id,
+              ]
+            );
+            await syncTodaySnapshotWithLiveStock(connection, req.user.agency_id, Number(row.product_id));
           }
         }
       }
@@ -571,6 +623,9 @@ export const getStockDashboard = async (req, res) => {
         domestic: Number(summaryRows[0]?.domestic || 0),
         commercial: Number(summaryRows[0]?.commercial || 0),
         fiveKg: Number(summaryRows[0]?.fiveKg || 0),
+        emptyDomestic: Number(summaryRows[0]?.emptyDomestic || 0),
+        emptyCommercial: Number(summaryRows[0]?.emptyCommercial || 0),
+        defective: Number(summaryRows[0]?.defective || 0),
       },
       data: detailsRows.map((row) => {
         const opening = Number(row.opening || 0);
@@ -578,41 +633,36 @@ export const getStockDashboard = async (req, res) => {
         const systemSales = Number(row.systemSales || 0);
         const purchase = Number(row.purchase || 0);
         const purchaseReturn = Number(row.purchaseReturn || 0);
-        const defective = Number(row.defective || 0);
-        const emptyCylinders = Number(row.emptyCylinders || 0);
 
         // System Opening
-        const systemOpening = Number(row.system_opening != null ? row.system_opening : row.systemStock || 0);
+        const systemOpening = Number(row.system_opening != null ? row.system_opening : row.liveSystemQty || 0);
 
-        // Physical Closing = Opening + Purchase - Sales
-        let physicalClosing = opening + purchase - sales;
+        // Current/Live views always match canonical `stock` table (Godown Manager source of truth)
+        let physicalClosing = Math.max(Number(row.liveGodownQty || 0), 0);
+        let systemClosing = Math.max(Number(row.liveSystemQty || 0), 0);
+        let emptyPhysical = Math.max(Number(row.liveEmptyQty || 0), 0);
+        let emptyStock = Math.max(Number(row.liveSystemEmptyQty || 0), 0);
+        let defective = Math.max(Number(row.liveDefectiveQty ?? row.defective ?? 0), 0);
 
-        // System Closing = System Opening + Purchase - System Sales (Domestic & Commercial OTP confirmed)
-        let systemClosing = systemOpening + purchase - systemSales;
-
-        // Empty physical: godown approved empty stock + in-transit empties collected by drivers
-        const liveEmptyQty = Number(row.liveEmptyQty != null ? row.liveEmptyQty : row.emptyQty || 0);
-        const collectedEmpties = Number(row.collectedEmpties || 0);
-        const returnedEmpties = Number(row.returnedEmpties || 0);
-        let emptyPhysical = liveEmptyQty + Math.max(collectedEmpties - returnedEmpties, 0);
-
-        // Empty system stock: tracked system_empty_quantity, fallback to collected/confirmed empties
-        const liveSystemEmptyQty = Number(row.liveSystemEmptyQty != null ? row.liveSystemEmptyQty : row.systemEmptyQty || 0);
-        let emptyStock = liveSystemEmptyQty > 0 ? liveSystemEmptyQty : (collectedEmpties > 0 ? collectedEmpties : 0);
-
-        // If the requested date is in the past and is_finalized = 1, read the saved closing_stock directly:
-        if (startDate < today && Number(row.is_finalized) === 1 && startDate === endDate) {
-          physicalClosing = Number(row.saved_closing_stock || 0);
-          systemClosing = Number(row.saved_system_closing || 0);
-          if (row.saved_empty_closing != null && Number(row.saved_empty_closing) > 0) {
-            emptyPhysical = Number(row.saved_empty_closing);
-          }
-          if (row.saved_system_empty_closing != null && Number(row.saved_system_empty_closing) > 0) {
-            emptyStock = Number(row.saved_system_empty_closing);
+        // Purely historical past range (< today) uses historical ledger values
+        if (!isLiveRange) {
+          if (Number(row.is_finalized) === 1 && startDate === endDate) {
+            physicalClosing = Number(row.saved_closing_stock || 0);
+            systemClosing = Number(row.saved_system_closing || 0);
+            emptyPhysical = Number(row.saved_empty_closing || 0);
+            emptyStock = Number(row.saved_system_empty_closing || 0);
+            defective = Number(row.defective || 0);
+          } else {
+            physicalClosing = Number(row.saved_closing_stock ?? (opening + purchase - sales));
+            systemClosing = Number(row.saved_system_closing ?? (systemOpening + purchase - systemSales));
+            emptyPhysical = Number(row.saved_empty_closing ?? row.liveEmptyQty ?? 0);
+            emptyStock = Number(row.saved_system_empty_closing ?? row.liveSystemEmptyQty ?? 0);
+            defective = Number(row.defective || 0);
           }
         }
 
         const systemStock = systemClosing;
+        const emptyCylinders = emptyPhysical;
 
         return {
           product_id: row.product_id,
@@ -1489,6 +1539,8 @@ export const updateOwnerStockProduct = async (req, res) => {
       price,
       categoryName,
       openingStock,
+      physicalStock,
+      closingStock,
       systemStock,
       emptyPhysical,
       emptyQuantity,
@@ -1575,7 +1627,9 @@ export const updateOwnerStockProduct = async (req, res) => {
       [updatedName, updatedType, updatedPrice, categoryId, targetProductId]
     );
 
+    const rawPhysicalEdit = physicalStock ?? closingStock;
     const hasStockUpdate =
+      rawPhysicalEdit !== undefined ||
       openingStock !== undefined ||
       systemStock !== undefined ||
       rawEmptyPhysical !== undefined ||
@@ -1593,6 +1647,9 @@ export const updateOwnerStockProduct = async (req, res) => {
         requestedStockAreaId
       );
 
+      const explicitPhysical = rawPhysicalEdit !== undefined && rawPhysicalEdit !== null && rawPhysicalEdit !== ""
+        ? Number(rawPhysicalEdit)
+        : null;
       const newOpening = openingStock !== undefined && openingStock !== null && openingStock !== ""
         ? Number(openingStock)
         : null;
@@ -1612,7 +1669,13 @@ export const updateOwnerStockProduct = async (req, res) => {
         [targetProductId, agencyId, stockAreaId]
       );
 
-      targetQuantity = newOpening !== null ? Math.floor(newOpening) : Number(existingStock?.quantity || 0);
+      if (explicitPhysical !== null) {
+        targetQuantity = Math.floor(explicitPhysical);
+      } else if (newOpening !== null) {
+        targetQuantity = Math.floor(newOpening);
+      } else {
+        targetQuantity = Number(existingStock?.quantity || 0);
+      }
       targetSystemQuantity = newSystem !== null ? Math.floor(newSystem) : Number(existingStock?.system_quantity || 0);
       targetEmptyQuantity = newEmptyPhysical !== null ? Math.floor(newEmptyPhysical) : Number(existingStock?.empty_quantity || 0);
       targetSystemEmptyQuantity = newSystemEmpty !== null ? Math.floor(newSystemEmpty) : Number(existingStock?.system_empty_quantity || 0);
@@ -1630,26 +1693,22 @@ export const updateOwnerStockProduct = async (req, res) => {
       // Ensure today's snapshot exists for this agency & area
       await ensureDailyStockSnapshot(connection, agencyId, null, stockAreaId);
 
-      // Update today's daily_stock_snapshots for snapshot_date = CURDATE()
+      // Update today's daily_stock_snapshots closing values to match live `stock`
       const [todaySnapshots] = await connection.query(
-        `SELECT id, opening_stock, system_opening, empty_opening, system_empty_opening, empty_closing, system_empty_closing, purchase_qty, sales_qty, system_sales_qty FROM daily_stock_snapshots WHERE agency_id = ? AND stock_area_id = ? AND product_id = ? AND snapshot_date = CURDATE() FOR UPDATE`,
+        `SELECT id, opening_stock, system_opening, empty_opening, system_empty_opening FROM daily_stock_snapshots WHERE agency_id = ? AND stock_area_id = ? AND product_id = ? AND snapshot_date = CURDATE() FOR UPDATE`,
         [agencyId, stockAreaId, targetProductId]
       );
 
       if (todaySnapshots.length) {
         const snap = todaySnapshots[0];
-        const updatedOpening = newOpening !== null ? Math.floor(newOpening) : Number(snap.opening_stock || 0);
-        const updatedSystemOpening = newSystem !== null ? Math.floor(newSystem) : Number(snap.system_opening || 0);
-        const purchaseQty = Number(snap.purchase_qty || 0);
-        const salesQty = Number(snap.sales_qty || 0);
-        const systemSalesQty = Number(snap.system_sales_qty || 0);
-        const newClosing = updatedOpening + purchaseQty - salesQty;
-        const newSystemClosing = updatedSystemOpening + purchaseQty - systemSalesQty;
-
-        const updatedEmptyOpening = newEmptyPhysical !== null ? Math.floor(newEmptyPhysical) : Number(snap.empty_opening || 0);
-        const updatedSystemEmptyOpening = newSystemEmpty !== null ? Math.floor(newSystemEmpty) : Number(snap.system_empty_opening || 0);
-        const updatedEmptyClosing = newEmptyPhysical !== null ? targetEmptyQuantity : Number(snap.empty_closing != null ? snap.empty_closing : targetEmptyQuantity);
-        const updatedSystemEmptyClosing = newSystemEmpty !== null ? targetSystemEmptyQuantity : Number(snap.system_empty_closing != null ? snap.system_empty_closing : targetSystemEmptyQuantity);
+        const updatedOpening = explicitPhysical === null && newOpening !== null
+          ? Math.floor(newOpening)
+          : Number(snap.opening_stock || 0);
+        const updatedSystemOpening = newSystem !== null
+          ? Number(snap.system_opening ?? Math.floor(newSystem))
+          : Number(snap.system_opening || 0);
+        const updatedEmptyOpening = Number(snap.empty_opening ?? targetEmptyQuantity);
+        const updatedSystemEmptyOpening = Number(snap.system_empty_opening ?? targetSystemEmptyQuantity);
 
         await connection.query(
           `
@@ -1667,13 +1726,13 @@ export const updateOwnerStockProduct = async (req, res) => {
           `,
           [
             updatedOpening,
-            newClosing,
+            targetQuantity,
             updatedSystemOpening,
-            newSystemClosing,
+            targetSystemQuantity,
             updatedEmptyOpening,
-            updatedEmptyClosing,
+            targetEmptyQuantity,
             updatedSystemEmptyOpening,
-            updatedSystemEmptyClosing,
+            targetSystemEmptyQuantity,
             snap.id,
           ]
         );
