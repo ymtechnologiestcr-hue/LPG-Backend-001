@@ -1,19 +1,19 @@
 import db from "../config/db.js";
+import { getIstDateString, toIstSql } from "../utils/sqlTimezone.js";
 
 const getDateRange = (req) => {
   const { timeframe, startDate, endDate } = req.query;
   const now = new Date();
-  const todayStr = now.toISOString().slice(0, 10);
+  const todayStr = getIstDateString(now);
 
   if (timeframe === "day") {
     return { start: `${todayStr} 00:00:00`, end: `${todayStr} 23:59:59`, label: "Today" };
   } else if (timeframe === "week") {
-    const d = new Date(now);
-    d.setDate(d.getDate() - 7);
-    return { start: `${d.toISOString().slice(0, 10)} 00:00:00`, end: `${todayStr} 23:59:59`, label: "This Week" };
+    const d = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+    return { start: `${getIstDateString(d)} 00:00:00`, end: `${todayStr} 23:59:59`, label: "This Week" };
   } else if (timeframe === "month") {
-    const d = new Date(now.getFullYear(), now.getMonth(), 1);
-    return { start: `${d.toISOString().slice(0, 10)} 00:00:00`, end: `${todayStr} 23:59:59`, label: "This Month" };
+    const [year, month] = todayStr.split("-");
+    return { start: `${year}-${month}-01 00:00:00`, end: `${todayStr} 23:59:59`, label: "This Month" };
   } else if (startDate && endDate) {
     return { start: `${startDate} 00:00:00`, end: `${endDate} 23:59:59`, label: `${startDate} to ${endDate}` };
   }
@@ -70,7 +70,7 @@ export const getSalesReport = async (req, res) => {
       `
       SELECT
         s.id,
-        DATE_FORMAT(CONVERT_TZ(s.created_at, '+00:00', '+05:30'), '%d/%m/%Y, %H:%i') AS date_formatted,
+        DATE_FORMAT(${toIstSql("s.created_at")}, '%d/%m/%Y, %H:%i') AS date_formatted,
         u.name AS customer_name,
         u.consumer_number,
         du.name AS driver_name,
@@ -96,7 +96,6 @@ export const getSalesReport = async (req, res) => {
       WHERE s.agency_id = ?
         AND s.created_at BETWEEN ? AND ?
       ORDER BY s.created_at DESC
-      LIMIT 100
       `,
       [agencyId, start, end]
     );
@@ -130,7 +129,7 @@ export const getCustomerMovementReport = async (req, res) => {
       `
       SELECT
         cnc.id,
-        DATE_FORMAT(CONVERT_TZ(cnc.created_at, '+00:00', '+05:30'), '%d/%m/%Y, %H:%i') AS date_formatted,
+        DATE_FORMAT(${toIstSql("cnc.created_at")}, '%d/%m/%Y, %H:%i') AS date_formatted,
         u.name AS customer_name,
         u.phone,
         u.consumer_number,
@@ -142,7 +141,6 @@ export const getCustomerMovementReport = async (req, res) => {
       WHERE cnc.agency_id = ?
         AND cnc.created_at BETWEEN ? AND ?
       ORDER BY cnc.created_at DESC
-      LIMIT 100
       `,
       [agencyId, start, end]
     );
@@ -152,7 +150,7 @@ export const getCustomerMovementReport = async (req, res) => {
       `
       SELECT
         t.id,
-        DATE_FORMAT(CONVERT_TZ(t.created_at, '+00:00', '+05:30'), '%d/%m/%Y, %H:%i') AS date_formatted,
+        DATE_FORMAT(${toIstSql("t.created_at")}, '%d/%m/%Y, %H:%i') AS date_formatted,
         old_u.name AS old_customer_name,
         old_u.consumer_number,
         COALESCE(cta.agency_name, t.reason) AS new_agency_name,
@@ -165,7 +163,6 @@ export const getCustomerMovementReport = async (req, res) => {
       WHERE t.agency_id = ?
         AND t.created_at BETWEEN ? AND ?
       ORDER BY t.created_at DESC
-      LIMIT 100
       `,
       [agencyId, start, end]
     );
@@ -175,7 +172,7 @@ export const getCustomerMovementReport = async (req, res) => {
       `
       SELECT
         nc.id,
-        DATE_FORMAT(CONVERT_TZ(nc.created_at, '+00:00', '+05:30'), '%d/%m/%Y, %H:%i') AS date_formatted,
+        DATE_FORMAT(${toIstSql("nc.created_at")}, '%d/%m/%Y, %H:%i') AS date_formatted,
         u.consumer_number,
         nc.old_name_snapshot,
         nc.new_name_requested,
@@ -186,7 +183,6 @@ export const getCustomerMovementReport = async (req, res) => {
       WHERE nc.agency_id = ?
         AND nc.created_at BETWEEN ? AND ?
       ORDER BY nc.created_at DESC
-      LIMIT 100
       `,
       [agencyId, start, end]
     );
@@ -258,7 +254,7 @@ export const getComplaintsReport = async (req, res) => {
       SELECT
         c.id,
         c.complaint_number,
-        DATE_FORMAT(CONVERT_TZ(c.created_at, '+00:00', '+05:30'), '%d/%m/%Y, %H:%i') AS date_formatted,
+        DATE_FORMAT(${toIstSql("c.created_at")}, '%d/%m/%Y, %H:%i') AS date_formatted,
         u.name AS customer_name,
         u.phone AS customer_phone,
         u.consumer_number,
@@ -274,7 +270,6 @@ export const getComplaintsReport = async (req, res) => {
       WHERE c.agency_id = ?
         AND c.created_at BETWEEN ? AND ?
       ORDER BY c.created_at DESC
-      LIMIT 100
       `,
       [agencyId, start, end]
     );
@@ -322,7 +317,7 @@ export const getOtpVerificationReport = async (req, res) => {
       `
       SELECT
         dso.id,
-        DATE_FORMAT(CONVERT_TZ(dso.created_at, '+00:00', '+05:30'), '%d/%m/%Y, %H:%i:%s') AS date_formatted,
+        DATE_FORMAT(${toIstSql("dso.created_at")}, '%d/%m/%Y, %H:%i:%s') AS date_formatted,
         cu.name AS customer_name,
         cu.consumer_number,
         du.name AS driver_name,
@@ -352,8 +347,7 @@ export const getOtpVerificationReport = async (req, res) => {
       LEFT JOIN users du ON du.id = d.user_id
       WHERE (s.agency_id = ? OR dso.agency_id = ?)
         AND dso.created_at BETWEEN ? AND ?
-      ORDER BY dso.created_at DESC
-      LIMIT 100
+      ORDER BY dso.created_at DESC, dso.id DESC
       `,
       [agencyId, agencyId, start, end]
     );

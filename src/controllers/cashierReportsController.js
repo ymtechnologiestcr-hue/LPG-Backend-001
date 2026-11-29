@@ -1,4 +1,5 @@
 import db from "../config/db.js";
+import { toIstSql } from "../utils/sqlTimezone.js";
 
 /**
  * Cashier Reports Controller
@@ -156,7 +157,7 @@ export const getCashierDailySalesReport = async (req, res) => {
       SELECT
         s.id AS sale_id,
         si.id AS item_id,
-        DATE_FORMAT(CONVERT_TZ(s.created_at, '+00:00', '+05:30'), '%d/%m/%Y') AS voucher_date,
+        DATE_FORMAT(${toIstSql("s.created_at")}, '%d/%m/%Y') AS voucher_date,
         CONCAT('VCH-', s.id) AS voucher_number,
         COALESCE(du.name, CASE WHEN s.sales_from = 'CASHIER' THEN 'Direct Office' ELSE 'Unassigned' END) AS delivery_boy_name,
         COALESCE(cu.name, 'Walk-in Customer') AS customer_name,
@@ -334,7 +335,7 @@ export const getCashierTotalCollectionReport = async (req, res) => {
       `
       SELECT
         sh.id,
-        DATE_FORMAT(CONVERT_TZ(COALESCE(sh.settled_at, sh.created_at), '+00:00', '+05:30'), '%d/%m/%Y') AS date,
+        DATE_FORMAT(${toIstSql("COALESCE(sh.settled_at, sh.created_at)")}, '%d/%m/%Y') AS date,
         CONCAT('VCH-', COALESCE(sh.sale_id, sh.id)) AS voucher_number,
         COALESCE(du.name, 'Unknown Driver') AS driver_name,
         sh.amount AS cash_collection
@@ -373,7 +374,7 @@ export const getCashierTotalCollectionReport = async (req, res) => {
       `
       SELECT
         sh.id,
-        DATE_FORMAT(CONVERT_TZ(COALESCE(sh.settled_at, sh.created_at), '+00:00', '+05:30'), '%d/%m/%Y') AS date,
+        DATE_FORMAT(${toIstSql("COALESCE(sh.settled_at, sh.created_at)")}, '%d/%m/%Y') AS date,
         CONCAT('VCH-', COALESCE(sh.sale_id, sh.id)) AS voucher_number,
         COALESCE(du.name, 'Unknown Driver') AS driver_name,
         sh.amount AS upi_collection
@@ -410,7 +411,7 @@ export const getCashierTotalCollectionReport = async (req, res) => {
       `
       SELECT
         s.id,
-        DATE_FORMAT(CONVERT_TZ(s.created_at, '+00:00', '+05:30'), '%d/%m/%Y') AS date,
+        DATE_FORMAT(${toIstSql("s.created_at")}, '%d/%m/%Y') AS date,
         COALESCE(du.name, 'Direct Booking') AS driver_name,
         COALESCE(cu.name, 'Online Customer') AS customer_name,
         COALESCE(cu.consumer_number, '-') AS consumer_number,
@@ -449,7 +450,7 @@ export const getCashierTotalCollectionReport = async (req, res) => {
       `
       SELECT
         s.id,
-        DATE_FORMAT(CONVERT_TZ(s.created_at, '+00:00', '+05:30'), '%d/%m/%Y') AS date,
+        DATE_FORMAT(${toIstSql("s.created_at")}, '%d/%m/%Y') AS date,
         CONCAT('VCH-', s.id) AS voucher_number,
         COALESCE(cu.name, 'Counter Customer') AS customer_name,
         COALESCE(cu.consumer_number, '-') AS consumer_number,
@@ -492,7 +493,7 @@ export const getCashierTotalCollectionReport = async (req, res) => {
       `
       SELECT
         pr.id,
-        DATE_FORMAT(CONVERT_TZ(COALESCE(pr.paid_at, pr.created_at), '+00:00', '+05:30'), '%d/%m/%Y') AS date,
+        DATE_FORMAT(${toIstSql("COALESCE(pr.paid_at, pr.created_at)")}, '%d/%m/%Y') AS date,
         CONCAT('PR-', pr.id) AS voucher_number,
         COALESCE(pr.customer_name_snapshot, cu.name, 'Customer') AS customer_name,
         COALESCE(pr.consumer_number_snapshot, cu.consumer_number, '-') AS consumer_number,
@@ -512,7 +513,7 @@ export const getCashierTotalCollectionReport = async (req, res) => {
       `
       SELECT
         nc.id,
-        DATE_FORMAT(CONVERT_TZ(COALESCE(nc.approved_at, nc.created_at), '+00:00', '+05:30'), '%d/%m/%Y') AS date,
+        DATE_FORMAT(${toIstSql("COALESCE(nc.approved_at, nc.created_at)")}, '%d/%m/%Y') AS date,
         CONCAT('NC-', nc.id) AS voucher_number,
         COALESCE(nc.new_name_requested, nc.old_name_snapshot, cu.name) AS customer_name,
         COALESCE(cu.consumer_number, '-') AS consumer_number,
@@ -532,7 +533,7 @@ export const getCashierTotalCollectionReport = async (req, res) => {
       `
       SELECT
         cnc.id,
-        DATE_FORMAT(CONVERT_TZ(COALESCE(cnc.paid_at, cnc.created_at), '+00:00', '+05:30'), '%d/%m/%Y') AS date,
+        DATE_FORMAT(${toIstSql("COALESCE(cnc.paid_at, cnc.created_at)")}, '%d/%m/%Y') AS date,
         CONCAT('CONN-', cnc.id) AS voucher_number,
         COALESCE(cu.name, 'Customer') AS customer_name,
         COALESCE(cu.consumer_number, '-') AS consumer_number,
@@ -570,7 +571,7 @@ export const getCashierTotalCollectionReport = async (req, res) => {
       `
       SELECT
         cr.id,
-        DATE_FORMAT(CONVERT_TZ(cr.created_at, '+00:00', '+05:30'), '%d/%m/%Y') AS date,
+        DATE_FORMAT(${toIstSql("cr.created_at")}, '%d/%m/%Y') AS date,
         CONCAT('REC-', cr.id) AS voucher_number,
         COALESCE(u.name, 'Cashier Counter') AS received_from,
         COALESCE(cr.description, cr.receipt_type, 'General Receipt') AS receipt_description,
@@ -679,7 +680,7 @@ export const getCashierExpensesReport = async (req, res) => {
       `
       SELECT
         e.id,
-        DATE_FORMAT(CONVERT_TZ(e.created_at, '+00:00', '+05:30'), '%d/%m/%Y') AS date,
+        DATE_FORMAT(${toIstSql("e.created_at")}, '%d/%m/%Y') AS date,
         CONCAT('EXP-', e.id) AS voucher_number,
         COALESCE(u.name, 'Driver') AS driver_name,
         COALESCE(e.category, 'General') AS expense_head,
@@ -721,7 +722,7 @@ export const getCashierExpensesReport = async (req, res) => {
       `
       SELECT
         oe.id,
-        DATE_FORMAT(CONVERT_TZ(oe.created_at, '+00:00', '+05:30'), '%d/%m/%Y') AS date,
+        DATE_FORMAT(${toIstSql("oe.created_at")}, '%d/%m/%Y') AS date,
         CONCAT('OFF-EXP-', oe.id) AS voucher_number,
         COALESCE(u.name, 'Office Admin / Cashier') AS payee_name,
         COALESCE(oe.category, 'General Office') AS expense_head,
@@ -1156,8 +1157,8 @@ export const getCashierClosingCashReport = async (req, res) => {
       `
       SELECT
         id,
-        DATE_FORMAT(CONVERT_TZ(created_at, '+00:00', '+05:30'), '%d/%m/%Y') AS closing_date,
-        DATE_FORMAT(CONVERT_TZ(created_at, '+00:00', '+05:30'), '%h:%i %p') AS closing_time,
+        DATE_FORMAT(${toIstSql("created_at")}, '%d/%m/%Y') AS closing_date,
+        DATE_FORMAT(${toIstSql("created_at")}, '%h:%i %p') AS closing_time,
         total_cash AS physical_cash,
         petty_cash,
         COALESCE(system_cash, 0) AS system_cash,

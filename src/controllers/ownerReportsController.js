@@ -3,6 +3,7 @@ import {
   getAgencyProductFilterParams,
   getAgencyProductSqlFilter,
 } from "../utils/agencyStockScope.js";
+import { toIstSql } from "../utils/sqlTimezone.js";
 
 const getISTTodayStr = () => {
   const formatter = new Intl.DateTimeFormat("en-CA", {
@@ -139,7 +140,7 @@ export const getOwnerSalesDetailedReport = async (req, res) => {
       SELECT
         s.id AS sale_id,
         si.id AS item_id,
-        DATE_FORMAT(CONVERT_TZ(s.created_at, '+00:00', '+05:30'), '%d/%m/%Y') AS voucher_date,
+        DATE_FORMAT(${toIstSql("s.created_at")}, '%d/%m/%Y') AS voucher_date,
         CONCAT('VCH-', s.id) AS voucher_number,
         COALESCE(du.name, CASE WHEN s.sales_from = 'CASHIER' THEN 'Direct Office' ELSE 'Unassigned' END) AS delivery_boy_name,
         COALESCE(cu.name, 'Walk-in Customer') AS customer_name,
@@ -300,7 +301,7 @@ export const getOwnerSalesDetailedReport = async (req, res) => {
       `SELECT id, name, type, price FROM products ORDER BY type DESC, name ASC`
     );
     const [customers] = await connection.query(
-      `SELECT id, name, consumer_number FROM users WHERE agency_id = ? AND role = 'CUSTOMER' ORDER BY name ASC LIMIT 100`,
+      `SELECT id, name, consumer_number FROM users WHERE agency_id = ? AND role = 'CUSTOMER' ORDER BY name ASC`,
       [agencyId]
     );
 
@@ -1081,7 +1082,7 @@ export const getOwnerDriverCashSettlements = async (req, res) => {
       SELECT
         d.id AS driver_id,
         u.name AS driver_name,
-        DATE_FORMAT(CONVERT_TZ(COALESCE(sh.settled_at, sh.created_at), '+00:00', '+05:30'), '%d/%m/%Y') AS date,
+        DATE_FORMAT(${toIstSql("COALESCE(sh.settled_at, sh.created_at)")}, '%d/%m/%Y') AS date,
         COALESCE(SUM(CASE WHEN sh.status IN ('SETTLED', 'ASSIGNED', 'PENDING') THEN sh.amount ELSE 0 END), 0) AS total_collected,
         COALESCE(SUM(CASE WHEN sh.status = 'SETTLED' THEN sh.amount ELSE 0 END), 0) AS total_settled
       FROM drivers d
@@ -1091,7 +1092,7 @@ export const getOwnerDriverCashSettlements = async (req, res) => {
       LEFT JOIN sales s ON s.id = sh.sale_id
       WHERE u.agency_id = ?
         AND (s.payment_method IS NULL OR s.payment_method != 'CREDIT')
-      GROUP BY d.id, u.name, DATE_FORMAT(CONVERT_TZ(COALESCE(sh.settled_at, sh.created_at), '+00:00', '+05:30'), '%d/%m/%Y')
+      GROUP BY d.id, u.name, DATE_FORMAT(${toIstSql("COALESCE(sh.settled_at, sh.created_at)")}, '%d/%m/%Y')
       ORDER BY u.name ASC
       `,
       [agencyId, `${startDate} 00:00:00`, `${endDate} 23:59:59`, agencyId]
@@ -1192,7 +1193,7 @@ export const getOwnerCreditSales = async (req, res) => {
       `
       SELECT
         s.id AS sale_id,
-        DATE_FORMAT(CONVERT_TZ(s.created_at, '+00:00', '+05:30'), '%d/%m/%Y') AS date,
+        DATE_FORMAT(${toIstSql("s.created_at")}, '%d/%m/%Y') AS date,
         CONCAT('VCH-', s.id) AS voucher_number,
         COALESCE(du.name, 'Direct Office') AS delivery_boy,
         COALESCE(cu.name, 'Hotel Taj') AS customer_name,
@@ -1766,7 +1767,7 @@ export const getOwnerComplaintsLogReport = async (req, res) => {
       SELECT
         c.id,
         CONCAT('CMP-', c.id) AS complaint_id,
-        DATE_FORMAT(CONVERT_TZ(c.created_at, '+00:00', '+05:30'), '%d/%m/%Y') AS date,
+        DATE_FORMAT(${toIstSql("c.created_at")}, '%d/%m/%Y') AS date,
         COALESCE(u.name, 'Valued Customer') AS customer_name,
         COALESCE(u.phone, '-') AS customer_phone,
         COALESCE(u.consumer_number, '-') AS consumer_number,

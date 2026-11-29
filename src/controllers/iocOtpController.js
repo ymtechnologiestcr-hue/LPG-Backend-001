@@ -1,6 +1,7 @@
 import db from "../config/db.js";
 import { resolveOrCreateAgencyStockAreaId } from "../utils/agencyStockScope.js";
 import { syncTodaySnapshotWithLiveStock } from "../utils/stockLedger.js";
+import { getTodayIstSql, toIstSql } from "../utils/sqlTimezone.js";
 
 const DEFAULT_STOCK_AREA_ID = 1;
 
@@ -66,9 +67,9 @@ export const getIocOtpSummary = async (req, res) => {
 
     const [rows] = await connection.query(`
       SELECT
-        COUNT(CASE WHEN DATE(CONVERT_TZ(dso.created_at, '+00:00', '+05:30')) = DATE(CONVERT_TZ(NOW(), '+00:00', '+05:30')) THEN 1 END) AS today_received,
-        COUNT(CASE WHEN DATE(CONVERT_TZ(dso.created_at, '+00:00', '+05:30')) = DATE(CONVERT_TZ(NOW(), '+00:00', '+05:30')) AND dso.status = 'PENDING' THEN 1 END) AS today_pending,
-        COUNT(CASE WHEN DATE(CONVERT_TZ(dso.created_at, '+00:00', '+05:30')) = DATE(CONVERT_TZ(NOW(), '+00:00', '+05:30')) AND dso.status = 'SENT' THEN 1 END) AS today_sent,
+        COUNT(CASE WHEN DATE(${toIstSql("dso.created_at")}) = DATE(${getTodayIstSql()}) THEN 1 END) AS today_received,
+        COUNT(CASE WHEN DATE(${toIstSql("dso.created_at")}) = DATE(${getTodayIstSql()}) AND dso.status = 'PENDING' THEN 1 END) AS today_pending,
+        COUNT(CASE WHEN DATE(${toIstSql("dso.created_at")}) = DATE(${getTodayIstSql()}) AND dso.status = 'SENT' THEN 1 END) AS today_sent,
         COUNT(CASE WHEN dso.status = 'PENDING' THEN 1 END) AS all_pending
       FROM driver_sale_otps dso
       INNER JOIN sales s ON s.id = dso.sale_id
@@ -118,7 +119,7 @@ export const listIocOtps = async (req, res) => {
     }
 
     if (date) {
-      filters.push("DATE(CONVERT_TZ(dso.created_at, '+00:00', '+05:30')) = ?");
+      filters.push(`DATE(${toIstSql("dso.created_at")}) = ?`);
       params.push(date);
     }
 
@@ -136,7 +137,7 @@ export const listIocOtps = async (req, res) => {
         dso.sale_id,
         dso.otp,
         dso.status,
-        DATE_FORMAT(CONVERT_TZ(dso.created_at, '+00:00', '+05:30'), '%d/%m/%Y, %H:%i:%s') AS created_at_formatted,
+        DATE_FORMAT(${toIstSql("dso.created_at")}, '%d/%m/%Y, %H:%i:%s') AS created_at_formatted,
         cu.name AS customer_name,
         cu.phone AS customer_phone,
         cu.consumer_number AS consumer_number,

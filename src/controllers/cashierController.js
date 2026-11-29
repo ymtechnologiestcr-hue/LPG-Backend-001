@@ -5,6 +5,7 @@ import {
 } from "../utils/agencyStockScope.js";
 import { syncTodaySnapshotWithLiveStock } from "../utils/stockLedger.js";
 import { resolvePublicMediaUrl } from "../utils/mediaUrl.js";
+import { toIstSql } from "../utils/sqlTimezone.js";
 
 const cashierDayLog = {
   opening: null,
@@ -1446,7 +1447,6 @@ export const getCashierPenaltyRequests = async (req, res) => {
       ${whereClause}
       ${dateClause}
       ORDER BY p.created_at DESC, p.id DESC
-      LIMIT 100
       `,
       queryParams,
     );
@@ -1638,7 +1638,6 @@ export const getCashierNameChangeRequests = async (req, res) => {
       ${whereClause}
       ${dateClause}
       ORDER BY r.created_at DESC, r.id DESC
-      LIMIT 100
       `,
       queryParams,
     );
@@ -1936,7 +1935,6 @@ export const getCashierTransferVoucherRequests = async (req, res) => {
       ${whereClause}
       ${dateClause}
       ORDER BY t.created_at DESC, t.id DESC
-      LIMIT 100
       `,
       queryParams,
     );
@@ -2200,7 +2198,6 @@ export const getCashierNewConnectionRequests = async (req, res) => {
         u.name,
         u.phone
       ORDER BY cnc.created_at DESC, cnc.id DESC
-      LIMIT 100
       `,
       queryParams,
     );
@@ -2522,7 +2519,6 @@ export const getOtherPayments = async (req, res) => {
       FROM other_payments
       ${whereClause}
       ORDER BY created_at DESC
-      LIMIT 100
       `,
       params,
     );
@@ -4730,7 +4726,7 @@ export const getCashierCreditSales = async (req, res) => {
     const params = [agencyId];
 
     if (startDate && endDate) {
-      filterSql += " AND DATE(CONVERT_TZ(s.created_at, '+00:00', '+05:30')) BETWEEN ? AND ?";
+      filterSql += ` AND DATE(${toIstSql("s.created_at")}) BETWEEN ? AND ?`;
       params.push(startDate, endDate);
     }
 
@@ -4754,8 +4750,8 @@ export const getCashierCreditSales = async (req, res) => {
       `
       SELECT
         s.id AS sale_id,
-        DATE_FORMAT(CONVERT_TZ(s.created_at, '+00:00', '+05:30'), '%d/%m/%Y %h:%i %p') AS created_at_formatted,
-        DATE_FORMAT(CONVERT_TZ(s.created_at, '+00:00', '+05:30'), '%d/%m/%Y') AS date,
+        DATE_FORMAT(${toIstSql("s.created_at")}, '%d/%m/%Y %h:%i %p') AS created_at_formatted,
+        DATE_FORMAT(${toIstSql("s.created_at")}, '%d/%m/%Y') AS date,
         CONCAT('VCH-', s.id) AS voucher_number,
         d.id AS driver_id,
         COALESCE(du.name, 'Direct Office') AS driver_name,
@@ -4993,7 +4989,7 @@ export const getCashierCreditSalePaymentHistory = async (req, res) => {
       `
       SELECT
         csp.id,
-        DATE_FORMAT(CONVERT_TZ(csp.created_at, '+00:00', '+05:30'), '%d/%m/%Y %h:%i %p') AS created_at_formatted,
+        DATE_FORMAT(${toIstSql("csp.created_at")}, '%d/%m/%Y %h:%i %p') AS created_at_formatted,
         DATE_FORMAT(csp.payment_date, '%d/%m/%Y') AS payment_date,
         csp.amount,
         csp.payment_method,

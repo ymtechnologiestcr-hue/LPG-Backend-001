@@ -44,7 +44,6 @@ export const searchCustomersDashboard = async (req, res) => {
       FROM users u
       ${whereClause}
       ORDER BY u.created_at DESC, u.id DESC
-      LIMIT 50
       `,
       params
     );
