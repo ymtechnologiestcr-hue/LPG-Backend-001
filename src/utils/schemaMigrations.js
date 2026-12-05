@@ -65,6 +65,11 @@ export const ensureSchemaUpdated = async (executor = db) => {
           "ALTER TABLE sales ADD COLUMN credit_status ENUM('PENDING','PARTIAL','PAID') NOT NULL DEFAULT 'PENDING'"
         );
       }
+      if (!sColNames.has("transportation_charge")) {
+        await executor.query(
+          "ALTER TABLE sales ADD COLUMN transportation_charge DECIMAL(10,2) NOT NULL DEFAULT 0.00"
+        );
+      }
 
       // Initialize pending_amount for any existing credit sales where pending_amount is 0 and status is PENDING
       await executor.query(`
@@ -163,6 +168,157 @@ export const ensureSchemaUpdated = async (executor = db) => {
         WHERE d.vehicle_number IS NOT NULL
           AND TRIM(d.vehicle_number) <> ''
       `);
+
+      // 6. Agency-scope categories, products, and stock_areas
+      const [catCols] = await executor.query(
+        `SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'categories'`
+      );
+      const catColNames = new Set(catCols.map((c) => c.COLUMN_NAME));
+      if (!catColNames.has("agency_id")) {
+        await executor.query(
+          "ALTER TABLE categories ADD COLUMN agency_id INT NULL AFTER id"
+        );
+      }
+
+      const [catIndexes] = await executor.query(
+        `
+        SELECT INDEX_NAME, GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX) AS cols
+        FROM information_schema.STATISTICS
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'categories' AND NON_UNIQUE = 0
+        GROUP BY INDEX_NAME
+        `
+      );
+      const hasCatGlobalName = catIndexes.some(
+        (i) => i.INDEX_NAME === "name" && i.cols === "name"
+      );
+      if (hasCatGlobalName) {
+        await executor.query("ALTER TABLE categories DROP INDEX `name`");
+      }
+      if (!catIndexes.some((i) => i.INDEX_NAME === "uq_categories_agency_name")) {
+        await executor.query(
+          "ALTER TABLE categories ADD UNIQUE INDEX uq_categories_agency_name (agency_id, name)"
+        );
+      }
+
+      const [prodCols] = await executor.query(
+        `SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'products'`
+      );
+      const prodColNames = new Set(prodCols.map((c) => c.COLUMN_NAME));
+      if (!prodColNames.has("agency_id")) {
+        await executor.query(
+          "ALTER TABLE products ADD COLUMN agency_id INT NULL AFTER id"
+        );
+      }
+      const [prodIndexes] = await executor.query(
+        `SELECT INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'products' AND INDEX_NAME = 'idx_products_agency'`
+      );
+      if (!prodIndexes.length) {
+        await executor.query(
+          "ALTER TABLE products ADD INDEX idx_products_agency (agency_id)"
+        );
+      }
+
+      const [areaIndexes] = await executor.query(
+        `
+        SELECT INDEX_NAME, GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX) AS cols
+        FROM information_schema.STATISTICS
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'stock_areas' AND NON_UNIQUE = 0
+        GROUP BY INDEX_NAME
+        `
+      );
+      const hasAreaGlobalName = areaIndexes.some(
+        (i) => i.INDEX_NAME === "uq_stock_areas_name" && i.cols === "name"
+      );
+      if (hasAreaGlobalName) {
+        await executor.query(
+          "ALTER TABLE stock_areas DROP INDEX uq_stock_areas_name"
+        );
+      }
+      if (!areaIndexes.some((i) => i.INDEX_NAME === "uq_stock_areas_agency_name")) {
+        await executor.query(
+          "ALTER TABLE stock_areas ADD UNIQUE INDEX uq_stock_areas_agency_name (agency_id, name)"
+        );
+      }
+
+      // Isolate test product if only used by agency 1
+      await executor.query(`
+        UPDATE products p
+        SET p.agency_id = 1
+        WHERE p.agency_id IS NULL
+          AND p.name LIKE 'TEST_LEDGER_PROD%'
+          AND NOT EXISTS (SELECT 1 FROM stock s WHERE s.product_id = p.id AND s.agency_id <> 1)
+          AND NOT EXISTS (
+            SELECT 1 FROM sales_items si INNER JOIN sales sl ON sl.id = si.sale_id
+            WHERE si.product_id = p.id AND sl.agency_id <> 1
+          )
+      `);
+
+      // Remove pre-populated all-zero snapshots on non-existent stock areas where agency never had activity for that product
+      await executor.query(`
+        DELETE dss
+        FROM daily_stock_snapshots dss
+        LEFT JOIN stock_areas sa ON sa.id = dss.stock_area_id AND sa.agency_id = dss.agency_id
+        WHERE sa.id IS NULL
+          AND dss.opening_stock = 0
+          AND dss.purchase_qty = 0
+          AND dss.sales_qty = 0
+          AND dss.system_sales_qty = 0
+          AND dss.closing_stock = 0
+          AND dss.empty_opening = 0
+          AND dss.empty_closing = 0
+          AND dss.system_opening = 0
+          AND dss.system_closing = 0
+          AND dss.system_empty_opening = 0
+          AND dss.system_empty_closing = 0
+          AND NOT EXISTS (
+            SELECT 1 FROM stock s
+            WHERE s.agency_id = dss.agency_id AND s.product_id = dss.product_id
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM stock_transactions st
+            WHERE st.agency_id = dss.agency_id AND st.product_id = dss.product_id
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM sales_items si
+            INNER JOIN sales sl ON sl.id = si.sale_id
+            WHERE sl.agency_id = dss.agency_id AND si.product_id = dss.product_id
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM purchase_load_items pli
+            INNER JOIN purchase_loads pl ON pl.id = pli.load_id
+            WHERE pl.agency_id = dss.agency_id AND pli.product_id = dss.product_id
+          )
+      `);
+
+      // Enforce at most one OWNER account per agency_id via an INVISIBLE generated column + UNIQUE index
+      const [userCols] = await executor.query(
+        `SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'users'`
+      );
+      const userColNames = new Set(userCols.map((c) => c.COLUMN_NAME));
+      if (!userColNames.has("owner_agency_id")) {
+        await executor.query(
+          "ALTER TABLE users ADD COLUMN owner_agency_id INT GENERATED ALWAYS AS (CASE WHEN role = 'OWNER' THEN agency_id ELSE NULL END) VIRTUAL INVISIBLE"
+        );
+      }
+
+      const [userIndexes] = await executor.query(
+        `SELECT INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'users' AND INDEX_NAME = 'uq_users_single_owner_per_agency'`
+      );
+      if (!userIndexes.length) {
+        const [duplicateOwners] = await executor.query(
+          `SELECT agency_id, COUNT(*) AS cnt FROM users WHERE role = 'OWNER' GROUP BY agency_id HAVING COUNT(*) > 1`
+        );
+        if (duplicateOwners.length) {
+          console.warn(
+            "Skipping uq_users_single_owner_per_agency; duplicate OWNER rows exist:",
+            duplicateOwners
+          );
+        } else {
+          await executor.query(
+            "ALTER TABLE users ADD UNIQUE INDEX uq_users_single_owner_per_agency (owner_agency_id)"
+          );
+        }
+      }
 
       migrated = true;
       console.log("Schema migration successfully completed.");
