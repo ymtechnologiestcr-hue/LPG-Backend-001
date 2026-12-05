@@ -31,18 +31,29 @@ export const getSalesReport = async (req, res) => {
     const [summaryRows] = await connection.query(
       `
       SELECT
-        COALESCE(SUM(si.quantity), 0) AS total_cylinders,
+        COALESCE((
+          SELECT SUM(si.quantity)
+          FROM sales_items si
+          INNER JOIN sales cylinder_sale ON cylinder_sale.id = si.sale_id
+          WHERE cylinder_sale.agency_id = ?
+            AND cylinder_sale.created_at BETWEEN ? AND ?
+            AND cylinder_sale.status = 'DELIVERED'
+        ), 0) AS total_cylinders,
         COALESCE(SUM(s.total_amount), 0) AS total_amount,
-        COALESCE(SUM(CASE WHEN s.payment_method = 'ONLINE' OR pm.type = 'COMPANY' THEN s.total_amount ELSE 0 END), 0) AS direct_amount,
-        COALESCE(SUM(CASE WHEN s.payment_method = 'CASH' OR pm.type = 'DRIVER' THEN s.total_amount ELSE 0 END), 0) AS indirect_amount
+        COALESCE(SUM(CASE WHEN s.payment_method = 'ONLINE' OR EXISTS (
+          SELECT 1 FROM payments pm
+          WHERE pm.sale_id = s.id AND pm.type = 'COMPANY'
+        ) THEN s.total_amount ELSE 0 END), 0) AS direct_amount,
+        COALESCE(SUM(CASE WHEN s.payment_method = 'CASH' OR EXISTS (
+          SELECT 1 FROM payments pm
+          WHERE pm.sale_id = s.id AND pm.type = 'DRIVER'
+        ) THEN s.total_amount ELSE 0 END), 0) AS indirect_amount
       FROM sales s
-      LEFT JOIN sales_items si ON si.sale_id = s.id
-      LEFT JOIN payments pm ON pm.sale_id = s.id
       WHERE s.agency_id = ?
         AND s.created_at BETWEEN ? AND ?
         AND s.status = 'DELIVERED'
       `,
-      [agencyId, start, end]
+      [agencyId, start, end, agencyId, start, end]
     );
 
     // Product item breakdown
@@ -64,6 +75,26 @@ export const getSalesReport = async (req, res) => {
       `,
       [agencyId, start, end]
     );
+
+    const [transportationRows] = await connection.query(
+      `
+      SELECT COALESCE(SUM(transportation_charge), 0) AS total
+      FROM sales
+      WHERE agency_id = ?
+        AND created_at BETWEEN ? AND ?
+        AND status = 'DELIVERED'
+      `,
+      [agencyId, start, end]
+    );
+    const transportationTotal = Number(transportationRows[0]?.total || 0);
+    if (transportationTotal > 0) {
+      productBreakdown.push({
+        product_name: "Transportation Charges",
+        product_type: "SERVICE",
+        quantity: 0,
+        total_revenue: transportationTotal,
+      });
+    }
 
     // Detailed transactions
     const [salesList] = await connection.query(

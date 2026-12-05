@@ -169,7 +169,8 @@ export const getCashierDailySalesReport = async (req, res) => {
         COALESCE(si.price, p.price, 0) AS unit_rate,
         s.status,
         s.sales_from,
-        s.payment_method
+        s.payment_method,
+        COALESCE(s.transportation_charge, 0) AS transportation_charge
       FROM sales_items si
       INNER JOIN sales s ON s.id = si.sale_id
       INNER JOIN products p ON p.id = si.product_id
@@ -188,14 +189,17 @@ export const getCashierDailySalesReport = async (req, res) => {
     const domesticSales = [];
     const commercialSales = [];
 
-    let domesticTotals = { totalQty: 0, totalTaxable: 0, totalCgst: 0, totalSgst: 0, totalAmount: 0 };
-    let commercialTotals = { totalQty: 0, totalTaxable: 0, totalCgst: 0, totalSgst: 0, totalAmount: 0 };
+    let domesticTotals = { totalQty: 0, totalTaxable: 0, totalCgst: 0, totalSgst: 0, totalAmount: 0, transportationTotal: 0 };
+    let commercialTotals = { totalQty: 0, totalTaxable: 0, totalCgst: 0, totalSgst: 0, totalAmount: 0, transportationTotal: 0 };
 
     for (const r of rows) {
       const isCommercial = r.product_type === "COMMERCIAL";
       const qty = Number(r.total_quantity || 0);
       const rate = Number(r.unit_rate || 0);
       const totalSalesValue = rate * qty;
+      const transportationCharge = r.sales_from === "DRIVER"
+        ? Number(r.transportation_charge || 0)
+        : 0;
 
       if (isCommercial) {
         // Commercial 18% GST (CGST 9% + SGST 9%)
@@ -215,10 +219,11 @@ export const getCashierDailySalesReport = async (req, res) => {
           itemName: r.item_name,
           totalQuantity: qty,
           rate: rate,
+          transportationCharge,
           taxableValue,
           cgst,
           sgst,
-          totalAmount,
+          totalAmount: totalAmount + transportationCharge,
         };
 
         commercialSales.push(record);
@@ -226,7 +231,8 @@ export const getCashierDailySalesReport = async (req, res) => {
         commercialTotals.totalTaxable += taxableValue;
         commercialTotals.totalCgst += cgst;
         commercialTotals.totalSgst += sgst;
-        commercialTotals.totalAmount += totalAmount;
+        commercialTotals.totalAmount += totalAmount + transportationCharge;
+        commercialTotals.transportationTotal += transportationCharge;
       } else {
         // Domestic 5% GST (CGST 2.5% + SGST 2.5%)
         // Taxable Value = Total sales value ÷ 1.05
@@ -243,10 +249,11 @@ export const getCashierDailySalesReport = async (req, res) => {
           itemName: r.item_name,
           totalQuantity: qty,
           rate: rate,
+          transportationCharge,
           taxableValue,
           cgst,
           sgst,
-          totalAmount,
+          totalAmount: totalAmount + transportationCharge,
         };
 
         domesticSales.push(record);
@@ -254,7 +261,8 @@ export const getCashierDailySalesReport = async (req, res) => {
         domesticTotals.totalTaxable += taxableValue;
         domesticTotals.totalCgst += cgst;
         domesticTotals.totalSgst += sgst;
-        domesticTotals.totalAmount += totalAmount;
+        domesticTotals.totalAmount += totalAmount + transportationCharge;
+        domesticTotals.transportationTotal += transportationCharge;
       }
     }
 
@@ -265,6 +273,7 @@ export const getCashierDailySalesReport = async (req, res) => {
       totalCgst: Math.round(domesticTotals.totalCgst * 100) / 100,
       totalSgst: Math.round(domesticTotals.totalSgst * 100) / 100,
       totalAmount: Math.round(domesticTotals.totalAmount * 100) / 100,
+      transportationTotal: Math.round(domesticTotals.transportationTotal * 100) / 100,
     };
 
     commercialTotals = {
@@ -273,6 +282,7 @@ export const getCashierDailySalesReport = async (req, res) => {
       totalCgst: Math.round(commercialTotals.totalCgst * 100) / 100,
       totalSgst: Math.round(commercialTotals.totalSgst * 100) / 100,
       totalAmount: Math.round(commercialTotals.totalAmount * 100) / 100,
+      transportationTotal: Math.round(commercialTotals.transportationTotal * 100) / 100,
     };
 
     // Filter metadata
@@ -309,6 +319,7 @@ export const getCashierDailySalesReport = async (req, res) => {
           totalTaxable: Math.round((domesticTotals.totalTaxable + commercialTotals.totalTaxable) * 100) / 100,
           totalGst: Math.round((domesticTotals.totalCgst + domesticTotals.totalSgst + commercialTotals.totalCgst + commercialTotals.totalSgst) * 100) / 100,
           totalAmount: Math.round((domesticTotals.totalAmount + commercialTotals.totalAmount) * 100) / 100,
+          transportationTotal: Math.round((domesticTotals.transportationTotal + commercialTotals.transportationTotal) * 100) / 100,
         },
       },
     });

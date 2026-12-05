@@ -755,6 +755,7 @@ export const getDriverDeliveriesApp = async (req, res) => {
           ELSE s.status
         END AS display_status,
         COALESCE(s.total_amount, 0) AS total_amount,
+        COALESCE(s.transportation_charge, 0) AS transportation_charge,
         s.created_at,
         s.delivered_at,
         CASE
@@ -782,6 +783,7 @@ export const getDriverDeliveriesApp = async (req, res) => {
         a.address,
         s.status,
         s.total_amount,
+        s.transportation_charge,
         s.created_at,
         s.delivered_at,
         s.payment_method
@@ -939,6 +941,7 @@ export const getDriverDeliveriesApp = async (req, res) => {
       rawStatus: item.raw_status,
       status: item.display_status,
       totalAmount: Number(item.total_amount || 0),
+      transportationCharge: Number(item.transportation_charge || 0),
       createdAt: item.created_at,
       deliveredAt: item.delivered_at,
       paymentMode: item.payment_mode || "N/A",
@@ -975,6 +978,7 @@ export const markSaleAsDelivered = async (req, res) => {
       saleIds,
       payment_method,
       empty_cylinder_qty = 0,
+      transportation_charge = 0,
       empty_product_id,
       created_by,
     } = req.body || {};
@@ -1085,6 +1089,7 @@ export const markSaleAsDelivered = async (req, res) => {
     }
 
     const numericEmptyQty = Number(empty_cylinder_qty || 0);
+    const transportationCharge = Number(transportation_charge || 0);
 
     if (Number.isNaN(numericEmptyQty) || numericEmptyQty < 0) {
       return res.status(400).json({
@@ -1093,11 +1098,27 @@ export const markSaleAsDelivered = async (req, res) => {
       });
     }
 
+    if (!Number.isFinite(transportationCharge) || transportationCharge < 0) {
+      return res.status(400).json({
+        success: false,
+        message: "transportation_charge must be a valid non-negative amount",
+      });
+    }
+
+    const normalizedPaymentMethod = String(payment_method || "").toUpperCase();
+    if (!["CASH", "UPI", "ONLINE", "CREDIT"].includes(normalizedPaymentMethod)) {
+      return res.status(400).json({
+        success: false,
+        message: "payment_method must be CASH, UPI, ONLINE, or CREDIT",
+      });
+    }
+
     await connection.beginTransaction();
 
     const [saleRows] = await connection.execute(
       `
-      SELECT id, status, total_amount, driver_id
+      SELECT id, status, total_amount, driver_id, agency_id,
+             amount_received, pending_amount, credit_status
       FROM sales
       WHERE id = ?
       FOR UPDATE
@@ -1113,15 +1134,91 @@ export const markSaleAsDelivered = async (req, res) => {
       });
     }
 
+    const sale = saleRows[0];
+    if (sale.status === "DELIVERED") {
+      await connection.rollback();
+      return res.status(200).json({
+        success: true,
+        message: "Sale was already delivered",
+        data: { updatedCount: 0, mode: "single", saleId: numericSaleId },
+      });
+    }
+
+    if (transportationCharge > 0) {
+      const isCredit = normalizedPaymentMethod === "CREDIT";
+      const updatedPending =
+        Number(sale.pending_amount || 0) +
+        (isCredit ? transportationCharge : 0);
+      const updatedReceived =
+        Number(sale.amount_received || 0) +
+        (isCredit ? 0 : transportationCharge);
+      const updatedCreditStatus = updatedPending <= 0
+        ? "PAID"
+        : updatedReceived > 0
+          ? "PARTIAL"
+          : "PENDING";
+      await connection.execute(
+        `
+        UPDATE sales
+        SET total_amount = COALESCE(total_amount, 0) + ?,
+            transportation_charge = COALESCE(transportation_charge, 0) + ?,
+            pending_amount = ?,
+            amount_received = ?,
+            credit_status = ?
+        WHERE id = ?
+        `,
+        [
+          transportationCharge,
+          transportationCharge,
+          updatedPending,
+          updatedReceived,
+          updatedCreditStatus,
+          numericSaleId,
+        ],
+      );
+
+      if (!isCredit) {
+        const paymentMode = normalizedPaymentMethod === "ONLINE"
+          ? "CARD"
+          : normalizedPaymentMethod;
+        const [paymentResult] = await connection.execute(
+          `
+          INSERT INTO payments (agency_id, sale_id, amount, method, status, type)
+          VALUES (?, ?, ?, ?, 'SUCCESS', 'DRIVER')
+          `,
+          [sale.agency_id, numericSaleId, transportationCharge, paymentMode],
+        );
+
+        if (["CASH", "UPI"].includes(normalizedPaymentMethod)) {
+          await connection.execute(
+            `
+            INSERT INTO settlement_history
+              (agency_id, driver_id, sale_id, payment_id, method, amount, status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, 'ASSIGNED', NOW())
+            `,
+            [
+              sale.agency_id,
+              sale.driver_id,
+              numericSaleId,
+              paymentResult.insertId,
+              normalizedPaymentMethod,
+              transportationCharge,
+            ],
+          );
+        }
+      }
+    }
+
     // update sale status always
     await connection.execute(
       `
       UPDATE sales
       SET status = 'DELIVERED',
-          delivered_at = NOW()
+          delivered_at = NOW(),
+          payment_method = ?
       WHERE id = ?
       `,
-      [numericSaleId],
+      [normalizedPaymentMethod, numericSaleId],
     );
 
     // update payment status only, as requested
@@ -1130,8 +1227,9 @@ export const markSaleAsDelivered = async (req, res) => {
       UPDATE payments
       SET status = 'SUCCESS'
       WHERE sale_id = ?
+        AND ? <> 'CREDIT'
       `,
-      [numericSaleId],
+      [numericSaleId, normalizedPaymentMethod],
     );
 
     // Empty cylinders collected during delivery are tracked on sales_items.
@@ -1206,6 +1304,7 @@ export const createDriverSale = async (req, res) => {
 
       payment_method = "CASH",
       amount = 0,
+      transportation_charge = 0,
 
       empty_cylinder_collected = false,
       delivered_qty = 1,
@@ -1226,6 +1325,7 @@ export const createDriverSale = async (req, res) => {
     const numericProductId = Number(product_id);
     const numericQuantity = Number(quantity || 1);
     const requestedAmount = Number(amount || 0);
+    const transportationCharge = Number(transportation_charge || 0);
     const numericDeliveredQty = Number(delivered_qty || numericQuantity);
     const numericEmptyCylinderQty = Number(empty_cylinder_qty || 0);
     const numericDefectiveQty = Number(defective_qty || 0);
@@ -1270,6 +1370,13 @@ export const createDriverSale = async (req, res) => {
       return res.status(400).json({
         success: false,
         message: "quantity must be greater than 0",
+      });
+    }
+
+    if (!Number.isFinite(transportationCharge) || transportationCharge < 0) {
+      return res.status(400).json({
+        success: false,
+        message: "transportation_charge must be a valid non-negative amount",
       });
     }
 
@@ -1570,8 +1677,9 @@ export const createDriverSale = async (req, res) => {
     }
 
     const unitPrice = Number(selectedProduct.price || 0);
-    const finalAmount =
+    const baseAmount =
       unitPrice > 0 ? unitPrice * numericQuantity : requestedAmount;
+    const finalAmount = baseAmount + transportationCharge;
 
     const isCreditSale = String(payment_method).toUpperCase() === "CREDIT";
     const initialReceived = isCreditSale ? 0 : finalAmount;
@@ -1588,6 +1696,7 @@ export const createDriverSale = async (req, res) => {
         client_tx_id,
         address_id,
         total_amount,
+        transportation_charge,
         payment_method,
         status,
         created_at,
@@ -1597,7 +1706,7 @@ export const createDriverSale = async (req, res) => {
         pending_amount,
         credit_status
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, 'DELIVERED', NOW(), NOW(), NOW(), ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'DELIVERED', NOW(), NOW(), NOW(), ?, ?, ?)
       `,
       [
         agencyId,
@@ -1606,6 +1715,7 @@ export const createDriverSale = async (req, res) => {
         normalizedClientTxId,
         addressId,
         finalAmount,
+        transportationCharge,
         payment_method,
         initialReceived,
         initialPending,
@@ -1767,6 +1877,7 @@ export const createDriverSale = async (req, res) => {
         quantity: numericQuantity,
         deliveredQty: numericDeliveredQty,
         amount: finalAmount,
+        transportationCharge,
         paymentMethod: payment_method,
         emptyCylinderCollected: numericEmptyCylinderQty > 0,
         emptyCylinderQty: numericEmptyCylinderQty,
@@ -4039,11 +4150,7 @@ export const getDriverProfileHistory = async (req, res) => {
 
           COALESCE(s.total_amount, 0) AS total_amount,
 
-          COALESCE(
-            MAX(CASE WHEN pay.status = 'SUCCESS' THEN pay.method ELSE NULL END),
-            s.payment_method,
-            'N/A'
-          ) AS payment_mode,
+          COALESCE(s.payment_method, 'N/A') AS payment_mode,
 
           s.created_at
         FROM sales s
@@ -4055,8 +4162,6 @@ export const getDriverProfileHistory = async (req, res) => {
           ON si.sale_id = s.id
         LEFT JOIN products p
           ON p.id = si.product_id
-        LEFT JOIN payments pay
-          ON pay.sale_id = s.id
         WHERE s.driver_id = ?
           AND s.status = 'DELIVERED'
           AND si.status = 'DELIVERED'
@@ -4131,6 +4236,159 @@ export const getDriverProfileHistory = async (req, res) => {
       message: "Failed to fetch driver profile history",
       error: error.message,
     });
+  }
+};
+
+export const correctDriverSalePaymentMode = async (req, res) => {
+  const connection = await db.getConnection();
+
+  try {
+    const userId = Number(req.user?.id);
+    const role = String(req.user?.role || "").toUpperCase().replace(/\s+/g, "_");
+    const requestedMethod = String(req.body?.payment_method || "").toUpperCase();
+    const allowedMethods = ["CASH", "UPI", "ONLINE", "CREDIT"];
+
+    if (!userId || !["DRIVER", "DELIVERY_AGENT"].includes(role)) {
+      return res.status(403).json({ success: false, message: "Only delivery agents can correct payment mode" });
+    }
+
+    if (!allowedMethods.includes(requestedMethod)) {
+      return res.status(400).json({
+        success: false,
+        message: "payment_method must be CASH, UPI, ONLINE, or CREDIT",
+      });
+    }
+
+    const [driverRows] = await connection.execute(
+      `SELECT id, agency_id FROM drivers WHERE user_id = ? LIMIT 1`,
+      [userId],
+    );
+    const driver = driverRows[0];
+    const agencyId = Number(driver?.agency_id || req.user?.agency_id || 1);
+    const requestedDriverId = await resolveDriverId(req.params.driverId, connection);
+    if (!driver || requestedDriverId !== Number(driver.id)) {
+      return res.status(403).json({ success: false, message: "You can only correct your own deliveries" });
+    }
+
+    const saleId = Number(req.params.saleId);
+    if (!saleId || !Number.isInteger(saleId)) {
+      return res.status(400).json({ success: false, message: "A valid saleId is required" });
+    }
+
+    await connection.beginTransaction();
+
+    const [saleRows] = await connection.execute(
+      `SELECT id, driver_id, agency_id, status, payment_method, total_amount
+       FROM sales WHERE id = ? AND driver_id = ? AND agency_id = ? FOR UPDATE`,
+      [saleId, driver.id, agencyId],
+    );
+    const sale = saleRows[0];
+    if (!sale || sale.status !== "DELIVERED") {
+      await connection.rollback();
+      return res.status(404).json({ success: false, message: "Delivered sale not found" });
+    }
+
+    if (String(sale.payment_method || "").toUpperCase() === requestedMethod) {
+      await connection.rollback();
+      return res.status(200).json({
+        success: true,
+        message: "Payment mode is already set to the selected method",
+        data: { saleId, paymentMethod: requestedMethod },
+      });
+    }
+
+    const [settlementRows] = await connection.execute(
+      `SELECT id, status FROM settlement_history
+       WHERE sale_id = ? AND driver_id = ? FOR UPDATE`,
+      [saleId, driver.id],
+    );
+    if (settlementRows.some((row) => ["PENDING", "SETTLED", "APPROVED"].includes(String(row.status || "").toUpperCase()))) {
+      await connection.rollback();
+      return res.status(409).json({
+        success: false,
+        message: "This delivery's collection has already been submitted or settled, so its payment mode cannot be corrected.",
+      });
+    }
+
+    const [paymentRows] = await connection.execute(
+      `SELECT id, amount FROM payments
+       WHERE sale_id = ? AND type = 'DRIVER' FOR UPDATE`,
+      [saleId],
+    );
+
+    const isCredit = requestedMethod === "CREDIT";
+    const paymentRecordMethod = requestedMethod === "ONLINE"
+      ? "CARD"
+      : isCredit
+        ? null
+        : requestedMethod;
+
+    await connection.execute(
+      `UPDATE sales
+       SET payment_method = ?,
+           amount_received = ?,
+           pending_amount = ?,
+           credit_status = ?
+       WHERE id = ? AND driver_id = ?`,
+      [
+        requestedMethod,
+        isCredit ? 0 : Number(sale.total_amount || 0),
+        isCredit ? Number(sale.total_amount || 0) : 0,
+        isCredit ? "PENDING" : "PAID",
+        saleId,
+        driver.id,
+      ],
+    );
+
+    if (paymentRows.length) {
+      await connection.execute(
+        `UPDATE payments SET method = ?, status = ?
+         WHERE sale_id = ? AND type = 'DRIVER'`,
+        [paymentRecordMethod, isCredit ? "PENDING" : "SUCCESS", saleId],
+      );
+    }
+
+    if (["CASH", "UPI"].includes(requestedMethod)) {
+      if (settlementRows.length) {
+        await connection.execute(
+          `UPDATE settlement_history SET method = ?
+           WHERE sale_id = ? AND driver_id = ? AND status = 'ASSIGNED'`,
+          [requestedMethod, saleId, driver.id],
+        );
+      } else {
+        for (const payment of paymentRows) {
+          await connection.execute(
+            `INSERT INTO settlement_history
+              (agency_id, driver_id, sale_id, payment_id, method, amount, status, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, 'ASSIGNED', NOW())`,
+            [agencyId, driver.id, saleId, payment.id, requestedMethod, Number(payment.amount || 0)],
+          );
+        }
+      }
+    } else if (settlementRows.length) {
+      await connection.execute(
+        `DELETE FROM settlement_history
+         WHERE sale_id = ? AND driver_id = ? AND status = 'ASSIGNED'`,
+        [saleId, driver.id],
+      );
+    }
+
+    await connection.commit();
+    return res.status(200).json({
+      success: true,
+      message: "Payment mode corrected successfully",
+      data: { saleId, paymentMethod: requestedMethod },
+    });
+  } catch (error) {
+    await connection.rollback();
+    console.error("correctDriverSalePaymentMode error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to correct payment mode",
+      error: error.message,
+    });
+  } finally {
+    connection.release();
   }
 };
 
@@ -4375,6 +4633,7 @@ export const getDriverDeliveryDetails = async (req, res) => {
         s.id AS sale_id,
         s.status AS sale_status,
         s.total_amount,
+        s.transportation_charge,
         s.payment_method,
         s.created_at,
         s.delivered_at,
@@ -4395,17 +4654,27 @@ export const getDriverDeliveryDetails = async (req, res) => {
         si.defective_qty,
         si.price AS item_price,
 
-        pay.method AS payment_method_used,
-        pay.amount AS payment_amount,
-        pay.status AS payment_status
+        (
+          SELECT GROUP_CONCAT(DISTINCT pay.method SEPARATOR ', ')
+          FROM payments pay
+          WHERE pay.sale_id = s.id
+        ) AS payment_method_used,
+        (
+          SELECT SUM(pay.amount)
+          FROM payments pay
+          WHERE pay.sale_id = s.id AND pay.status = 'SUCCESS'
+        ) AS payment_amount,
+        CASE
+          WHEN s.payment_method = 'CREDIT' THEN 'PENDING'
+          WHEN EXISTS (SELECT 1 FROM payments pay WHERE pay.sale_id = s.id AND pay.status = 'SUCCESS') THEN 'SUCCESS'
+          ELSE 'PENDING'
+        END AS payment_status
 
       FROM sales s
       LEFT JOIN users u ON u.id = s.customer_id
       LEFT JOIN addresses a ON a.id = s.address_id
       LEFT JOIN sales_items si ON si.sale_id = s.id
       LEFT JOIN products p ON p.id = si.product_id
-      LEFT JOIN payments pay ON pay.sale_id = s.id
-
       WHERE s.id = ?
       LIMIT 1
       `,
@@ -4444,6 +4713,7 @@ export const getDriverDeliveryDetails = async (req, res) => {
           deliveredQty: Number(row.delivered_qty || 0),
           unitPrice: Number(row.item_price || row.product_price || 0),
           total: Number(row.total_amount || 0),
+          transportationCharge: Number(row.transportation_charge || 0),
         },
 
         returnCylinder: {

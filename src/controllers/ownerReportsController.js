@@ -1102,20 +1102,50 @@ export const getOwnerDriverCashSettlements = async (req, res) => {
     const [itemRows] = await connection.query(
       `
       SELECT
-        s.driver_id,
-        p.name AS item_name,
-        COALESCE(SUM(si.quantity), 0) AS qty,
-        COALESCE(SUM(si.price * si.quantity), 0) AS amount
-      FROM sales s
-      INNER JOIN sales_items si ON si.sale_id = s.id
-      INNER JOIN products p ON p.id = si.product_id
-      WHERE s.agency_id = ?
-        AND s.status = 'DELIVERED'
-        AND s.payment_method != 'CREDIT'
-        AND s.created_at BETWEEN ? AND ?
-      GROUP BY s.driver_id, p.name
+        item_rows.driver_id,
+        item_rows.item_name,
+        SUM(item_rows.qty) AS qty,
+        SUM(item_rows.amount) AS amount
+      FROM (
+        SELECT
+          s.driver_id,
+          p.name AS item_name,
+          COALESCE(SUM(si.quantity), 0) AS qty,
+          COALESCE(SUM(si.price * si.quantity), 0) AS amount
+        FROM sales s
+        INNER JOIN sales_items si ON si.sale_id = s.id
+        INNER JOIN products p ON p.id = si.product_id
+        WHERE s.agency_id = ?
+          AND s.status = 'DELIVERED'
+          AND s.payment_method != 'CREDIT'
+          AND s.created_at BETWEEN ? AND ?
+        GROUP BY s.driver_id, p.name
+
+        UNION ALL
+
+        SELECT
+          s.driver_id,
+          'Transportation Charges' AS item_name,
+          0 AS qty,
+          COALESCE(SUM(s.transportation_charge), 0) AS amount
+        FROM sales s
+        WHERE s.agency_id = ?
+          AND s.status = 'DELIVERED'
+          AND s.payment_method != 'CREDIT'
+          AND s.created_at BETWEEN ? AND ?
+          AND s.transportation_charge > 0
+        GROUP BY s.driver_id
+      ) item_rows
+      GROUP BY item_rows.driver_id, item_rows.item_name
       `,
-      [agencyId, `${startDate} 00:00:00`, `${endDate} 23:59:59`]
+      [
+        agencyId,
+        `${startDate} 00:00:00`,
+        `${endDate} 23:59:59`,
+        agencyId,
+        `${startDate} 00:00:00`,
+        `${endDate} 23:59:59`,
+      ]
     );
 
     const driverItemsMap = {};
@@ -1569,6 +1599,32 @@ export const getOwnerDriverPerformanceReport = async (req, res) => {
       `,
       [agencyId, start, end]
     );
+
+    const [transportationRows] = await connection.query(
+      `
+      SELECT s.driver_id, u.name AS driver_name,
+        SUM(s.transportation_charge) AS transportation_charge
+      FROM sales s
+      INNER JOIN drivers d ON d.id = s.driver_id
+      INNER JOIN users u ON u.id = d.user_id
+      WHERE s.agency_id = ?
+        AND s.status = 'DELIVERED'
+        AND s.created_at BETWEEN ? AND ?
+        AND s.transportation_charge > 0
+      GROUP BY s.driver_id, u.name
+      `,
+      [agencyId, start, end]
+    );
+    transportationRows.forEach((row) => {
+      rows.push({
+        driver_id: row.driver_id,
+        driver_name: row.driver_name,
+        item_name: "Transportation Charges",
+        delivered_qty: 0,
+        system_updated_qty: 0,
+        total_amount: row.transportation_charge,
+      });
+    });
 
     // Active days calculation: distinct dates with allocation or delivery
     const [activeDayRows] = await connection.query(

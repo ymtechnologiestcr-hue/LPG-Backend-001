@@ -2383,6 +2383,89 @@ export const getDeliveryDrivers = async (req, res) => {
   }
 };
 
+export const getDriverInHandStock = async (req, res) => {
+  try {
+    const [rows] = await db.execute(
+      `
+      SELECT
+        d.id AS driver_id,
+        u.name AS driver_name,
+        p.id AS product_id,
+        p.name AS product_name,
+        p.type AS product_type,
+        SUM(COALESCE(asi.quantity, 0)) AS allocated_qty,
+        SUM(COALESCE(delivery_data.delivered_qty, 0)) AS delivered_qty,
+        SUM(COALESCE(return_data.empty_returned_qty, 0)) AS empty_returned_qty,
+        SUM(COALESCE(return_data.defective_returned_qty, 0)) AS defective_returned_qty,
+        SUM(GREATEST(
+          COALESCE(asi.quantity, 0)
+          - COALESCE(delivery_data.delivered_qty, 0)
+          - COALESCE(return_data.empty_returned_qty, 0)
+          - COALESCE(return_data.defective_returned_qty, 0), 0
+        )) AS in_hand_qty
+      FROM drivers d
+      INNER JOIN users u ON u.id = d.user_id
+      INNER JOIN sales a ON a.driver_id = d.id
+        AND a.status = 'ASSIGNED'
+        AND a.agency_id = ?
+      INNER JOIN sales_items asi ON asi.sale_id = a.id
+        AND asi.allocation_sales_item_id IS NULL
+      INNER JOIN products p ON p.id = asi.product_id
+      LEFT JOIN (
+        SELECT child.allocation_sales_item_id,
+          SUM(COALESCE(child.delivered_qty, child.quantity, 0)) AS delivered_qty
+        FROM sales_items child
+        INNER JOIN sales cs ON cs.id = child.sale_id
+          AND cs.status = 'DELIVERED'
+          AND cs.agency_id = ?
+        WHERE child.allocation_sales_item_id IS NOT NULL
+        GROUP BY child.allocation_sales_item_id
+      ) delivery_data ON delivery_data.allocation_sales_item_id = asi.id
+      LEFT JOIN (
+        SELECT st.allocation_sales_item_id,
+          SUM(CASE WHEN st.is_defective = 0 THEN COALESCE(st.quantity, 0) ELSE 0 END) AS empty_returned_qty,
+          SUM(CASE WHEN st.is_defective = 1 THEN COALESCE(st.quantity, 0) ELSE 0 END) AS defective_returned_qty
+        FROM stock_transactions st
+        WHERE st.stock_from = 'driver'
+          AND st.type = 'PURCHASE_RETURN'
+          AND st.isApproved IN (0, 1)
+          AND st.allocation_sales_item_id IS NOT NULL
+          AND st.agency_id = ?
+        GROUP BY st.allocation_sales_item_id
+      ) return_data ON return_data.allocation_sales_item_id = asi.id
+      WHERE u.agency_id = ?
+      GROUP BY d.id, u.name, p.id, p.name, p.type
+      HAVING in_hand_qty > 0
+      ORDER BY u.name ASC, p.name ASC
+      `,
+      [req.user.agency_id, req.user.agency_id, req.user.agency_id, req.user.agency_id],
+    );
+
+    return res.json({
+      success: true,
+      data: rows.map((row) => ({
+        driverId: Number(row.driver_id),
+        driverName: row.driver_name,
+        productId: Number(row.product_id),
+        productName: row.product_name || 'Cylinder',
+        productType: row.product_type || '',
+        allocatedQty: Number(row.allocated_qty || 0),
+        deliveredQty: Number(row.delivered_qty || 0),
+        emptyReturnedQty: Number(row.empty_returned_qty || 0),
+        defectiveReturnedQty: Number(row.defective_returned_qty || 0),
+        inHandQty: Number(row.in_hand_qty || 0),
+      })),
+    });
+  } catch (error) {
+    console.error('getDriverInHandStock error:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to fetch delivery agent in-hand stock',
+      error: error.message,
+    });
+  }
+};
+
 export const getDriverDayWiseSummary = async (req, res) => {
   try {
     const { driverId } = req.params;

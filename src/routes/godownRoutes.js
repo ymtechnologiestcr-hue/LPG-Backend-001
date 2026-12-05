@@ -14,6 +14,7 @@ import {
     getDefectiveLoads,
     createDefectiveLoad,
     getDeliveryDrivers,
+    getDriverInHandStock,
     getDriverDayWiseSummary,
     createDriverAllocation,
     getReturnsToday,
@@ -43,6 +44,7 @@ router.put("/stock-out-loads/:loadId/approve", approveStockOutLoad);
 router.get("/defective-loads", getDefectiveLoads);
 router.post("/defective-loads", createDefectiveLoad);
 router.get("/delivery-drivers", getDeliveryDrivers);
+router.get("/delivery-drivers/in-hand-stock", getDriverInHandStock);
 router.get("/drivers/:driverId/day-wise-summary", getDriverDayWiseSummary);
 router.post("/driver-allocation", createDriverAllocation);
 router.get("/returns-today", getReturnsToday);

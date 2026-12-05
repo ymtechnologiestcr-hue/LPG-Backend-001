@@ -1,10 +1,10 @@
 import express from "express";
-import { getDriverDashboard } from "../controllers/driverController.js";
+import { getDriverDashboard, correctDriverSalePaymentMode } from "../controllers/driverController.js";
 import { createDriver, getDriverDeliveriesApp, markSaleAsDelivered, createDriverSale, getDriverCollectionSummary, 
     settleDriverCollectionsByMethod, getDriverInHandSummary, returnInHandToGodown, getDriverCollectionHistory,
 getDriverEmptyCylindersToday, getDriverEmptyCylindersHistory, approveTodayEmptyCylinderReturns, getDriverProfileHistory,
 searchProductsForDriverApp, findCustomerForDriverApp, getAllocatedCylinders, getDriverDeliveryDetails, createInHandRequest,
-createEmptyCylinderReturnRequest, getAllocatedBatchDetail, getAvailableBatchesForDriver, findBookingCustomer,
+    createEmptyCylinderReturnRequest, getAllocatedBatchDetail, getAvailableBatchesForDriver, findBookingCustomer,
 createBookingCustomer, createDriverBooking, getDriverBookings, cancelDriverBooking, getDriverReturnableEmptyProducts, createDriverReturn} from "../controllers/driverController.js";
 
 const router = express.Router();
@@ -26,6 +26,7 @@ router.get("/:driverId/empty-cylinders/history", getDriverEmptyCylindersHistory)
 router.get("/:driverId/empty-cylinders/returnable-products", getDriverReturnableEmptyProducts);
 router.put("/:driverId/empty-cylinders/approve-today", approveTodayEmptyCylinderReturns);
 router.get("/:driverId/profile-history", getDriverProfileHistory);
+router.put("/:driverId/sales/:saleId/payment-mode", correctDriverSalePaymentMode);
 router.get("/products/search", searchProductsForDriverApp);
 router.get("/customers/find", findCustomerForDriverApp);
 router.get('/:driverId/allocated-cylinders', getAllocatedCylinders);
