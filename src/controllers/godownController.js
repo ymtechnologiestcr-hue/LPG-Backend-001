@@ -2296,10 +2296,8 @@ export const getDeliveryDrivers = async (req, res) => {
       GROUP BY s.driver_id
     `, [req.user.agency_id]);
 
-    // In-hand returns for each driver within date range. Requests awaiting
-    // approval count too (isApproved IN (0, 1)) so this figure - and therefore
-    // the in-hand total below - agrees with the driver app and with what gets
-    // carried forward to the next day.
+    // Returns of allocated cylinders. Customer-collected EMPTY_RETURN rows
+    // are tracked separately and must not reduce filled cylinders in hand.
     const [returnStats] = await db.execute(`
       SELECT
         st.driver_id,
@@ -2395,7 +2393,8 @@ export const getDriverInHandStock = async (req, res) => {
         p.type AS product_type,
         SUM(COALESCE(asi.quantity, 0)) AS allocated_qty,
         SUM(COALESCE(delivery_data.delivered_qty, 0)) AS delivered_qty,
-        SUM(COALESCE(return_data.empty_returned_qty, 0)) AS empty_returned_qty,
+        SUM(COALESCE(return_data.empty_returned_qty, 0))
+          + COALESCE(MAX(empty_return_data.empty_returned_qty), 0) AS empty_returned_qty,
         SUM(COALESCE(return_data.defective_returned_qty, 0)) AS defective_returned_qty,
         SUM(GREATEST(
           COALESCE(asi.quantity, 0)
@@ -2433,12 +2432,34 @@ export const getDriverInHandStock = async (req, res) => {
           AND st.agency_id = ?
         GROUP BY st.allocation_sales_item_id
       ) return_data ON return_data.allocation_sales_item_id = asi.id
+      LEFT JOIN (
+        SELECT st.driver_id, st.product_id,
+          SUM(COALESCE(st.quantity, 0)) AS empty_returned_qty
+        FROM stock_transactions st
+        LEFT JOIN sales linked_sale
+          ON linked_sale.id = st.reference_id
+         AND linked_sale.driver_id = st.driver_id
+        WHERE st.stock_from = 'driver'
+          AND st.type = 'EMPTY_RETURN'
+          AND st.isApproved = 1
+          AND st.agency_id = ?
+          AND linked_sale.id IS NULL
+        GROUP BY st.driver_id, st.product_id
+      ) empty_return_data
+        ON empty_return_data.driver_id = d.id
+       AND empty_return_data.product_id = p.id
       WHERE u.agency_id = ?
       GROUP BY d.id, u.name, p.id, p.name, p.type
-      HAVING in_hand_qty > 0
+      HAVING in_hand_qty > 0 OR empty_returned_qty > 0
       ORDER BY u.name ASC, p.name ASC
       `,
-      [req.user.agency_id, req.user.agency_id, req.user.agency_id, req.user.agency_id],
+      [
+        req.user.agency_id,
+        req.user.agency_id,
+        req.user.agency_id,
+        req.user.agency_id,
+        req.user.agency_id,
+      ],
     );
 
     return res.json({
@@ -2507,8 +2528,8 @@ export const getDriverDayWiseSummary = async (req, res) => {
       GROUP BY DATE(COALESCE(cs.delivered_at, cs.created_at))
     `, [driverId, req.user.agency_id]);
 
-    // Day-wise returns to the godown. Pending requests count too (isApproved
-    // IN (0, 1)) so the ledger matches the in-hand figure shown to the driver.
+    // Returns of allocated cylinders. Customer-collected EMPTY_RETURN rows
+    // are separate and do not reduce allocated filled-cylinder balances.
     const [returnRows] = await db.execute(`
       SELECT
         DATE(st.created_at) AS activity_date,
@@ -2739,6 +2760,7 @@ export const createDriverAllocation = async (req, res) => {
         return res.status(400).json({
           success: false,
           message: `Insufficient stock for product ${productId}. Available ${availableQty}, required ${requiredQty}`,
+          availableStock: { productId, quantity: availableQty },
         });
       }
     }

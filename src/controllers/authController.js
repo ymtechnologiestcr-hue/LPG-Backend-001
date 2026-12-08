@@ -171,10 +171,10 @@ export const googleLogin = async (req, res) => {
 
   if (!user) {
     const [r] = await db.execute(
-      "INSERT INTO users (email) VALUES (?)",
+      "INSERT INTO users (email, role, customer_type) VALUES (?, 'CUSTOMER', 'NEW')",
       [decoded.email]
     );
-    user = { id: r.insertId, email: decoded.email };
+    user = { id: r.insertId, email: decoded.email, role: "CUSTOMER", customer_type: "NEW" };
   }
 
   res.json({ token: generateToken(user), user });
@@ -192,10 +192,10 @@ export const phoneLogin = async (req, res) => {
 
   if (!user) {
     const [r] = await db.execute(
-      "INSERT INTO users (phone) VALUES (?)",
+      "INSERT INTO users (phone, role, customer_type) VALUES (?, 'CUSTOMER', 'NEW')",
       [decoded.phone_number]
     );
-    user = { id: r.insertId, phone: decoded.phone_number };
+    user = { id: r.insertId, phone: decoded.phone_number, role: "CUSTOMER", customer_type: "NEW" };
   }
 
   res.json({ token: generateToken(user), user });

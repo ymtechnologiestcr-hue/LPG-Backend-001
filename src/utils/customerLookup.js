@@ -2,6 +2,10 @@
  * Utility for flexible customer lookup and customer searching.
  * Supports finding customers by consumer number, phone number, consumer ID, or name.
  */
+import {
+  canCustomerReturnCylinder,
+  normalizeCustomerType,
+} from "./customerType.js";
 
 export const findCustomerForLookup = async (
   connection,
@@ -131,6 +135,7 @@ export const findCustomerForLookup = async (
       u.phone,
       u.consumer_number AS consumer_number,
       u.consumer_id AS consumer_id,
+      u.customer_type AS customer_type,
       u.agency_id,
       COALESCE(
         (SELECT a.address FROM addresses a WHERE a.user_id = u.id ORDER BY a.is_default DESC, a.id DESC LIMIT 1),
@@ -144,7 +149,14 @@ export const findCustomerForLookup = async (
     [...params, ...orderParams]
   );
 
-  return rows[0] || null;
+  if (!rows[0]) return null;
+  const customerType = normalizeCustomerType(rows[0].customer_type);
+  return {
+    ...rows[0],
+    customer_type: customerType,
+    customerType,
+    canReturnCylinder: canCustomerReturnCylinder(customerType),
+  };
 };
 
 export const searchCustomersList = async (
@@ -227,6 +239,7 @@ export const searchCustomersList = async (
       u.email,
       u.company_name,
       u.consumer_number AS consumer_number,
+      u.customer_type AS customer_type,
       COALESCE(
         (SELECT a.address FROM addresses a WHERE a.user_id = u.id ORDER BY a.is_default DESC, a.id DESC LIMIT 1),
         ''
@@ -239,5 +252,13 @@ export const searchCustomersList = async (
     params
   );
 
-  return rows;
+  return rows.map((row) => {
+    const customerType = normalizeCustomerType(row.customer_type);
+    return {
+      ...row,
+      customer_type: customerType,
+      customerType,
+      canReturnCylinder: canCustomerReturnCylinder(customerType),
+    };
+  });
 };

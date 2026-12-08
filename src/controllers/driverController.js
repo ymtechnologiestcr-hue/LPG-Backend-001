@@ -6,6 +6,13 @@ import {
   resolveOrCreateAgencyStockAreaId,
 } from "../utils/agencyStockScope.js";
 import { syncTodaySnapshotWithLiveStock } from "../utils/stockLedger.js";
+import {
+  CUSTOMER_TYPE,
+  canCustomerReturnCylinder,
+  isCylinderProduct,
+  normalizeCustomerType,
+  promoteCustomerToExisting,
+} from "../utils/customerType.js";
 
 const getBatchNo = (saleId) => `B-${saleId}`;
 const toNumber = (value) => Number(value || 0);
@@ -589,6 +596,7 @@ export const findCustomerForDriverApp = async (req, res) => {
         u.phone,
         u.email,
         u.consumer_number,
+        u.customer_type,
         a.address
       FROM users u
       LEFT JOIN addresses a
@@ -613,6 +621,8 @@ export const findCustomerForDriverApp = async (req, res) => {
       });
     }
 
+    const customerType = normalizeCustomerType(rows[0].customer_type);
+
     return res.status(200).json({
       success: true,
       message: "Customer found successfully",
@@ -621,7 +631,11 @@ export const findCustomerForDriverApp = async (req, res) => {
         name: rows[0].name,
         phone: rows[0].phone,
         email: rows[0].email,
+        consumerNumber: rows[0].consumer_number || null,
         address: rows[0].address || "",
+        customerType,
+        customer_type: customerType,
+        canReturnCylinder: canCustomerReturnCylinder(customerType),
       },
     });
   } catch (error) {
@@ -740,6 +754,7 @@ export const getDriverDeliveriesApp = async (req, res) => {
         s.customer_id,
         u.name AS customer_name,
         u.consumer_number,
+        u.customer_type,
         a.address,
         COALESCE(
           GROUP_CONCAT(DISTINCT pr.name ORDER BY pr.name SEPARATOR ', '),
@@ -756,6 +771,7 @@ export const getDriverDeliveriesApp = async (req, res) => {
         END AS display_status,
         COALESCE(s.total_amount, 0) AS total_amount,
         COALESCE(s.transportation_charge, 0) AS transportation_charge,
+        COALESCE(s.transportation_charge_tax, 0) AS transportation_charge_tax,
         s.created_at,
         s.delivered_at,
         CASE
@@ -780,10 +796,12 @@ export const getDriverDeliveriesApp = async (req, res) => {
         s.customer_id,
         u.name,
         u.consumer_number,
+        u.customer_type,
         a.address,
         s.status,
         s.total_amount,
         s.transportation_charge,
+        s.transportation_charge_tax,
         s.created_at,
         s.delivered_at,
         s.payment_method
@@ -930,24 +948,31 @@ export const getDriverDeliveriesApp = async (req, res) => {
       newDelivery: 0,
     };
 
-    const deliveries = deliveryRows.map((item) => ({
-      saleId: Number(item.sale_id),
-      customerId: item.customer_id ? Number(item.customer_id) : null,
-      customerName: item.customer_name || "Unknown Customer",
-      consumerNumber: item.consumer_number || null,
-      address: item.address || "No address available",
-      product: item.product_name || "N/A",
-      quantity: Number(item.quantity || 0),
-      rawStatus: item.raw_status,
-      status: item.display_status,
-      totalAmount: Number(item.total_amount || 0),
-      transportationCharge: Number(item.transportation_charge || 0),
-      createdAt: item.created_at,
-      deliveredAt: item.delivered_at,
-      paymentMode: item.payment_mode || "N/A",
-      showMarkDelivered: item.raw_status !== "DELIVERED",
-      cylinderType: item.cylinder_type || "N/A",
-    }));
+    const deliveries = deliveryRows.map((item) => {
+      const customerType = normalizeCustomerType(item.customer_type);
+      return {
+        saleId: Number(item.sale_id),
+        customerId: item.customer_id ? Number(item.customer_id) : null,
+        customerName: item.customer_name || "Unknown Customer",
+        consumerNumber: item.consumer_number || null,
+        customerType,
+        customer_type: customerType,
+        canReturnCylinder: canCustomerReturnCylinder(customerType),
+        address: item.address || "No address available",
+        product: item.product_name || "N/A",
+        quantity: Number(item.quantity || 0),
+        rawStatus: item.raw_status,
+        status: item.display_status,
+        totalAmount: Number(item.total_amount || 0),
+        transportationCharge: Number(item.transportation_charge || 0),
+      transportationChargeTax: Number(item.transportation_charge_tax || 0),
+        createdAt: item.created_at,
+        deliveredAt: item.delivered_at,
+        paymentMode: item.payment_mode || "N/A",
+        showMarkDelivered: item.raw_status !== "DELIVERED",
+        cylinderType: item.cylinder_type || "N/A",
+      };
+    });
 
     return res.status(200).json({
       success: true,
@@ -1064,6 +1089,28 @@ export const markSaleAsDelivered = async (req, res) => {
         updatableIds,
       );
 
+      await connection.execute(
+        `
+        UPDATE users u
+        INNER JOIN sales s ON s.customer_id = u.id
+        SET u.customer_type = 'EXISTING'
+        WHERE s.id IN (${updatePlaceholders})
+          AND u.role = 'CUSTOMER'
+          AND u.customer_type = 'NEW'
+          AND EXISTS (
+            SELECT 1
+            FROM sales_items si
+            INNER JOIN products p ON p.id = si.product_id
+            LEFT JOIN categories c ON c.id = p.category_id
+            WHERE si.sale_id = s.id
+              AND LOWER(COALESCE(c.name, '')) NOT LIKE '%regulator%'
+              AND LOWER(COALESCE(p.name, '')) NOT LIKE '%regulator%'
+              AND LOWER(COALESCE(p.name, '')) NOT REGEXP '(^|[^a-z])pr([^a-z]|$)'
+          )
+        `,
+        updatableIds,
+      );
+
       return res.status(200).json({
         success: true,
         message: "Sales marked as delivered successfully",
@@ -1117,7 +1164,7 @@ export const markSaleAsDelivered = async (req, res) => {
 
     const [saleRows] = await connection.execute(
       `
-      SELECT id, status, total_amount, driver_id, agency_id,
+      SELECT id, customer_id, status, total_amount, driver_id, agency_id,
              amount_received, pending_amount, credit_status
       FROM sales
       WHERE id = ?
@@ -1144,14 +1191,49 @@ export const markSaleAsDelivered = async (req, res) => {
       });
     }
 
+    let customerType = CUSTOMER_TYPE.NEW;
+    if (sale.customer_id) {
+      const [custRows] = await connection.execute(
+        `SELECT customer_type FROM users WHERE id = ? AND role = 'CUSTOMER' LIMIT 1 FOR UPDATE`,
+        [sale.customer_id],
+      );
+      if (custRows.length) {
+        customerType = normalizeCustomerType(custRows[0].customer_type);
+      }
+    }
+
+    if (!canCustomerReturnCylinder(customerType) && numericEmptyQty > 0) {
+      await connection.rollback();
+      return res.status(400).json({
+        success: false,
+        message:
+          "New customers have not purchased a cylinder before and cannot return empty cylinders on their first purchase.",
+      });
+    }
+
+    const effectiveEmptyQty = canCustomerReturnCylinder(customerType)
+      ? numericEmptyQty
+      : 0;
+
     if (transportationCharge > 0) {
       const isCredit = normalizedPaymentMethod === "CREDIT";
+      const [productRows] = await connection.execute(
+        `SELECT p.type
+         FROM sales_items si
+         INNER JOIN products p ON p.id = si.product_id
+         WHERE si.sale_id = ?
+         LIMIT 1`,
+        [numericSaleId],
+      );
+      const transportationTaxRate = productRows[0]?.type === "COMMERCIAL" ? 0.18 : 0.05;
+      const transportationChargeTax = Math.round(transportationCharge * transportationTaxRate * 100) / 100;
+      const totalTransportationCost = transportationCharge + transportationChargeTax;
       const updatedPending =
         Number(sale.pending_amount || 0) +
-        (isCredit ? transportationCharge : 0);
+        (isCredit ? totalTransportationCost : 0);
       const updatedReceived =
         Number(sale.amount_received || 0) +
-        (isCredit ? 0 : transportationCharge);
+        (isCredit ? 0 : totalTransportationCost);
       const updatedCreditStatus = updatedPending <= 0
         ? "PAID"
         : updatedReceived > 0
@@ -1162,14 +1244,16 @@ export const markSaleAsDelivered = async (req, res) => {
         UPDATE sales
         SET total_amount = COALESCE(total_amount, 0) + ?,
             transportation_charge = COALESCE(transportation_charge, 0) + ?,
+            transportation_charge_tax = COALESCE(transportation_charge_tax, 0) + ?,
             pending_amount = ?,
             amount_received = ?,
             credit_status = ?
         WHERE id = ?
         `,
         [
+          totalTransportationCost,
           transportationCharge,
-          transportationCharge,
+          transportationChargeTax,
           updatedPending,
           updatedReceived,
           updatedCreditStatus,
@@ -1186,7 +1270,7 @@ export const markSaleAsDelivered = async (req, res) => {
           INSERT INTO payments (agency_id, sale_id, amount, method, status, type)
           VALUES (?, ?, ?, ?, 'SUCCESS', 'DRIVER')
           `,
-          [sale.agency_id, numericSaleId, transportationCharge, paymentMode],
+          [sale.agency_id, numericSaleId, totalTransportationCost, paymentMode],
         );
 
         if (["CASH", "UPI"].includes(normalizedPaymentMethod)) {
@@ -1202,7 +1286,7 @@ export const markSaleAsDelivered = async (req, res) => {
               numericSaleId,
               paymentResult.insertId,
               normalizedPaymentMethod,
-              transportationCharge,
+              totalTransportationCost,
             ],
           );
         }
@@ -1247,8 +1331,27 @@ export const markSaleAsDelivered = async (req, res) => {
           delivered_qty = quantity
       WHERE sale_id = ?
       `,
-      [numericEmptyQty, numericEmptyQty, numericEmptyQty, numericSaleId],
+      [effectiveEmptyQty, effectiveEmptyQty, effectiveEmptyQty, numericSaleId],
     );
+
+    const [saleProductRows] = await connection.execute(
+      `
+      SELECT p.id, p.name, c.name AS category_name
+      FROM sales_items si
+      INNER JOIN products p ON p.id = si.product_id
+      LEFT JOIN categories c ON c.id = p.category_id
+      WHERE si.sale_id = ?
+      `,
+      [numericSaleId],
+    );
+    const hasCylinderDelivery =
+      !saleProductRows.length ||
+      saleProductRows.some((prod) => isCylinderProduct(prod));
+    let nextCustomerType = customerType;
+    if (sale.customer_id && hasCylinderDelivery) {
+      await promoteCustomerToExisting(connection, sale.customer_id);
+      nextCustomerType = CUSTOMER_TYPE.EXISTING;
+    }
 
     await connection.commit();
 
@@ -1259,6 +1362,8 @@ export const markSaleAsDelivered = async (req, res) => {
         updatedCount: 1,
         mode: "single",
         saleId: numericSaleId,
+        customerType: nextCustomerType,
+        canReturnCylinder: canCustomerReturnCylinder(nextCustomerType),
       },
     });
   } catch (error) {
@@ -1294,6 +1399,7 @@ export const createDriverSale = async (req, res) => {
   try {
     const {
       driver_id,
+      customer_id = null,
       customer_name,
       phone,
       address,
@@ -1316,7 +1422,6 @@ export const createDriverSale = async (req, res) => {
       allocation_sales_item_id = null,
       batch_no = null,
       otp = null,
-      customer_id = null,
       client_tx_id = null,
       idempotency_key = null,
     } = req.body;
@@ -1440,9 +1545,10 @@ export const createDriverSale = async (req, res) => {
 
     const [productRows] = await connection.execute(
       `
-      SELECT id, name, type, price
+      SELECT p.id, p.name, p.type, p.price, c.name AS category_name
       FROM products p
-      WHERE id = ?
+      LEFT JOIN categories c ON c.id = p.category_id
+      WHERE p.id = ?
         AND ${getAgencyProductSqlFilter("p")}
       LIMIT 1
       `,
@@ -1553,16 +1659,21 @@ export const createDriverSale = async (req, res) => {
     }
 
     let customerId = customer_id ? Number(customer_id) : null;
+    let resolvedCustomerType = CUSTOMER_TYPE.NEW;
 
     // Verify if the passed customerId actually exists in this agency
     if (customerId && customerId > 0) {
       const [existingUserRows] = await connection.execute(
-        `SELECT id FROM users WHERE id = ? AND agency_id = ? LIMIT 1`,
+        `SELECT id, customer_type FROM users WHERE id = ? AND agency_id = ? LIMIT 1`,
         [customerId, agencyId],
       );
       if (!existingUserRows.length) {
         console.warn(`createDriverSale: customer_id ${customerId} does not exist in agency ${agencyId}; re-resolving by phone/name.`);
         customerId = null;
+      } else {
+        resolvedCustomerType = normalizeCustomerType(
+          existingUserRows[0].customer_type,
+        );
       }
     } else {
       customerId = null;
@@ -1570,11 +1681,14 @@ export const createDriverSale = async (req, res) => {
 
     if (!customerId && allocation_sale_id) {
       const [origSaleRows] = await connection.execute(
-        `SELECT s.customer_id FROM sales s INNER JOIN users u ON u.id = s.customer_id WHERE s.id = ? AND s.agency_id = ? LIMIT 1`,
+        `SELECT s.customer_id, u.customer_type FROM sales s INNER JOIN users u ON u.id = s.customer_id WHERE s.id = ? AND s.agency_id = ? LIMIT 1`,
         [Number(allocation_sale_id), agencyId],
       );
       if (origSaleRows.length && origSaleRows[0].customer_id) {
         customerId = origSaleRows[0].customer_id;
+        resolvedCustomerType = normalizeCustomerType(
+          origSaleRows[0].customer_type,
+        );
       }
     }
 
@@ -1583,7 +1697,7 @@ export const createDriverSale = async (req, res) => {
     if (!customerId && phone && String(phone).trim() !== "") {
       [existingCustomers] = await connection.execute(
         `
-        SELECT id
+        SELECT id, customer_type
         FROM users
         WHERE phone = ? AND agency_id = ? AND role = 'CUSTOMER'
         LIMIT 1
@@ -1595,7 +1709,7 @@ export const createDriverSale = async (req, res) => {
     if (!customerId && !existingCustomers.length && customer_name && String(customer_name).trim() !== "") {
       [existingCustomers] = await connection.execute(
         `
-        SELECT id
+        SELECT id, customer_type
         FROM users
         WHERE name = ? AND agency_id = ? AND role = 'CUSTOMER'
         LIMIT 1
@@ -1607,6 +1721,9 @@ export const createDriverSale = async (req, res) => {
     if (!customerId) {
       if (existingCustomers.length) {
         customerId = existingCustomers[0].id;
+        resolvedCustomerType = normalizeCustomerType(
+          existingCustomers[0].customer_type,
+        );
 
         await connection.execute(
           `
@@ -1617,6 +1734,7 @@ export const createDriverSale = async (req, res) => {
           [customer_name, customerId],
         );
       } else {
+        resolvedCustomerType = CUSTOMER_TYPE.NEW;
         const [customerResult] = await connection.execute(
           `
           INSERT INTO users
@@ -1625,16 +1743,29 @@ export const createDriverSale = async (req, res) => {
             name,
             phone,
             role,
+            customer_type,
             created_at,
             updated_at
           )
-          VALUES (?, ?, ?, 'CUSTOMER', NOW(), NOW())
+          VALUES (?, ?, ?, 'CUSTOMER', ?, NOW(), NOW())
           `,
-          [agencyId, customer_name, phone || null],
+          [agencyId, customer_name, phone || null, CUSTOMER_TYPE.NEW],
         );
 
         customerId = customerResult.insertId;
       }
+    }
+
+    if (
+      !canCustomerReturnCylinder(resolvedCustomerType) &&
+      (numericEmptyCylinderQty > 0 || numericDefectiveQty > 0)
+    ) {
+      await connection.rollback();
+      return res.status(400).json({
+        success: false,
+        message:
+          "New customers have not purchased a cylinder before and cannot return empty cylinders on their first purchase.",
+      });
     }
 
     let addressId = null;
@@ -1677,9 +1808,14 @@ export const createDriverSale = async (req, res) => {
     }
 
     const unitPrice = Number(selectedProduct.price || 0);
-    const baseAmount =
-      unitPrice > 0 ? unitPrice * numericQuantity : requestedAmount;
-    const finalAmount = baseAmount + transportationCharge;
+    const baseAmount = String(payment_method).toUpperCase() === "ONLINE"
+      ? requestedAmount
+      : unitPrice > 0
+        ? unitPrice * numericQuantity
+        : requestedAmount;
+    const transportationTaxRate = selectedProduct.type === "COMMERCIAL" ? 0.18 : 0.05;
+    const transportationChargeTax = Math.round(transportationCharge * transportationTaxRate * 100) / 100;
+    const finalAmount = baseAmount + transportationCharge + transportationChargeTax;
 
     const isCreditSale = String(payment_method).toUpperCase() === "CREDIT";
     const initialReceived = isCreditSale ? 0 : finalAmount;
@@ -1697,6 +1833,7 @@ export const createDriverSale = async (req, res) => {
         address_id,
         total_amount,
         transportation_charge,
+        transportation_charge_tax,
         payment_method,
         status,
         created_at,
@@ -1706,7 +1843,7 @@ export const createDriverSale = async (req, res) => {
         pending_amount,
         credit_status
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'DELIVERED', NOW(), NOW(), NOW(), ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'DELIVERED', NOW(), NOW(), NOW(), ?, ?, ?)
       `,
       [
         agencyId,
@@ -1716,6 +1853,7 @@ export const createDriverSale = async (req, res) => {
         addressId,
         finalAmount,
         transportationCharge,
+        transportationChargeTax,
         payment_method,
         initialReceived,
         initialPending,
@@ -1847,6 +1985,13 @@ export const createDriverSale = async (req, res) => {
       );
     }
 
+    const purchasedCylinder = isCylinderProduct(selectedProduct);
+    let finalCustomerType = resolvedCustomerType;
+    if (purchasedCylinder) {
+      await promoteCustomerToExisting(connection, customerId);
+      finalCustomerType = CUSTOMER_TYPE.EXISTING;
+    }
+
     await connection.commit();
 
     return res.status(201).json({
@@ -1855,6 +2000,8 @@ export const createDriverSale = async (req, res) => {
       data: {
         saleId,
         customerId,
+        customerType: finalCustomerType,
+        canReturnCylinder: canCustomerReturnCylinder(finalCustomerType),
         addressId,
         paymentId,
 
@@ -1878,6 +2025,7 @@ export const createDriverSale = async (req, res) => {
         deliveredQty: numericDeliveredQty,
         amount: finalAmount,
         transportationCharge,
+        transportationChargeTax,
         paymentMethod: payment_method,
         emptyCylinderCollected: numericEmptyCylinderQty > 0,
         emptyCylinderQty: numericEmptyCylinderQty,
@@ -1977,6 +2125,7 @@ export const createDriverReturn = async (req, res) => {
   try {
     const {
       driver_id,
+      customer_id = null,
       customer_name,
       phone,
       address,
@@ -2107,36 +2256,67 @@ export const createDriverReturn = async (req, res) => {
       });
     }
 
-    // Resolve or create the customer + address (same upsert pattern as sales).
-    let customerId = null;
+    // Only existing customers who have already purchased at least one cylinder
+    // from this agency are allowed to return an empty cylinder.
+    let customerId = customer_id ? Number(customer_id) : null;
+    let resolvedCustomerType = CUSTOMER_TYPE.NEW;
+
+    if (customerId && Number.isInteger(customerId) && customerId > 0) {
+      const [idRows] = await connection.execute(
+        `SELECT id, customer_type FROM users WHERE id = ? AND agency_id = ? AND role = 'CUSTOMER' LIMIT 1`,
+        [customerId, effectiveAgencyId],
+      );
+      if (idRows.length) {
+        resolvedCustomerType = normalizeCustomerType(idRows[0].customer_type);
+      } else {
+        customerId = null;
+      }
+    } else {
+      customerId = null;
+    }
 
     let existingCustomers = [];
 
-    if (phone && String(phone).trim() !== "") {
+    if (!customerId && phone && String(phone).trim() !== "") {
       [existingCustomers] = await connection.execute(
-        `SELECT id FROM users WHERE phone = ? AND agency_id = ? AND role = 'CUSTOMER' LIMIT 1`,
-        [phone, effectiveAgencyId],
+        `SELECT id, customer_type FROM users WHERE phone = ? AND agency_id = ? AND role = 'CUSTOMER' LIMIT 1`,
+        [String(phone).trim(), effectiveAgencyId],
       );
     }
 
-    if (existingCustomers.length) {
+    if (
+      !customerId &&
+      !existingCustomers.length &&
+      (!phone || String(phone).trim() === "") &&
+      customer_name &&
+      String(customer_name).trim() !== ""
+    ) {
+      [existingCustomers] = await connection.execute(
+        `SELECT id, customer_type FROM users WHERE name = ? AND agency_id = ? AND role = 'CUSTOMER' LIMIT 1`,
+        [String(customer_name).trim(), effectiveAgencyId],
+      );
+    }
+
+    if (!customerId && existingCustomers.length) {
       customerId = existingCustomers[0].id;
-
-      await connection.execute(
-        `UPDATE users SET name = ? WHERE id = ? AND role = 'CUSTOMER'`,
-        [customer_name, customerId],
+      resolvedCustomerType = normalizeCustomerType(
+        existingCustomers[0].customer_type,
       );
-    } else {
-      const [customerResult] = await connection.execute(
-        `
-        INSERT INTO users (agency_id, name, phone, role, created_at, updated_at)
-        VALUES (?, ?, ?, 'CUSTOMER', NOW(), NOW())
-        `,
-        [effectiveAgencyId, customer_name, phone || null],
-      );
-
-      customerId = customerResult.insertId;
     }
+
+    if (!customerId || !canCustomerReturnCylinder(resolvedCustomerType)) {
+      await connection.rollback();
+      return res.status(400).json({
+        success: false,
+        message:
+          "New customers must purchase a cylinder from the agency before returning an empty cylinder.",
+      });
+    }
+
+    await connection.execute(
+      `UPDATE users SET name = COALESCE(?, name) WHERE id = ? AND role = 'CUSTOMER'`,
+      [customer_name, customerId],
+    );
 
     let addressId = null;
 
@@ -4278,7 +4458,8 @@ export const correctDriverSalePaymentMode = async (req, res) => {
     await connection.beginTransaction();
 
     const [saleRows] = await connection.execute(
-      `SELECT id, driver_id, agency_id, status, payment_method, total_amount
+      `SELECT id, driver_id, agency_id, status, payment_method, total_amount,
+              transportation_charge, transportation_charge_tax, created_at, delivered_at
        FROM sales WHERE id = ? AND driver_id = ? AND agency_id = ? FOR UPDATE`,
       [saleId, driver.id, agencyId],
     );
@@ -4298,7 +4479,7 @@ export const correctDriverSalePaymentMode = async (req, res) => {
     }
 
     const [settlementRows] = await connection.execute(
-      `SELECT id, status FROM settlement_history
+      `SELECT id, status, created_at FROM settlement_history
        WHERE sale_id = ? AND driver_id = ? FOR UPDATE`,
       [saleId, driver.id],
     );
@@ -4316,6 +4497,27 @@ export const correctDriverSalePaymentMode = async (req, res) => {
       [saleId],
     );
 
+    const [saleItemRows] = await connection.execute(
+      `SELECT
+         COALESCE(SUM(
+           COALESCE(NULLIF(si.price, 0), p.price, 0) *
+           COALESCE(NULLIF(si.delivered_qty, 0), si.quantity, 0)
+         ), 0) AS cylinder_amount,
+         COALESCE(MAX(p.type), 'DOMESTIC') AS product_type
+       FROM sales_items si
+       LEFT JOIN products p ON p.id = si.product_id
+       WHERE si.sale_id = ?`,
+      [saleId],
+    );
+
+    const cylinderAmount = Number(saleItemRows[0]?.cylinder_amount || 0);
+    const transportationCharge = Number(sale.transportation_charge || 0);
+    const taxRate = saleItemRows[0]?.product_type === "COMMERCIAL" ? 0.18 : 0.05;
+    const transportationChargeTax = Math.round(transportationCharge * taxRate * 100) / 100;
+    const correctedTotal = requestedMethod === "ONLINE"
+      ? transportationCharge + transportationChargeTax
+      : cylinderAmount + transportationCharge + transportationChargeTax;
+
     const isCredit = requestedMethod === "CREDIT";
     const paymentRecordMethod = requestedMethod === "ONLINE"
       ? "CARD"
@@ -4326,46 +4528,75 @@ export const correctDriverSalePaymentMode = async (req, res) => {
     await connection.execute(
       `UPDATE sales
        SET payment_method = ?,
+           total_amount = ?,
+           transportation_charge_tax = ?,
            amount_received = ?,
            pending_amount = ?,
            credit_status = ?
        WHERE id = ? AND driver_id = ?`,
       [
         requestedMethod,
-        isCredit ? 0 : Number(sale.total_amount || 0),
-        isCredit ? Number(sale.total_amount || 0) : 0,
+        correctedTotal,
+        transportationChargeTax,
+        isCredit ? 0 : correctedTotal,
+        isCredit ? correctedTotal : 0,
         isCredit ? "PENDING" : "PAID",
         saleId,
         driver.id,
       ],
     );
 
+    let primaryPaymentId = paymentRows[0]?.id || null;
     if (paymentRows.length) {
       await connection.execute(
-        `UPDATE payments SET method = ?, status = ?
+        `UPDATE payments SET method = ?, status = ?, amount = CASE WHEN id = ? THEN ? ELSE 0 END
          WHERE sale_id = ? AND type = 'DRIVER'`,
-        [paymentRecordMethod, isCredit ? "PENDING" : "SUCCESS", saleId],
+        [paymentRecordMethod, isCredit ? "PENDING" : "SUCCESS", primaryPaymentId, correctedTotal, saleId],
       );
+    } else {
+      const [paymentResult] = await connection.execute(
+        `INSERT INTO payments (agency_id, sale_id, amount, method, status, type)
+         VALUES (?, ?, ?, ?, ?, 'DRIVER')`,
+        [agencyId, saleId, correctedTotal, paymentRecordMethod, isCredit ? "PENDING" : "SUCCESS"],
+      );
+      primaryPaymentId = paymentResult.insertId;
     }
 
     if (["CASH", "UPI"].includes(requestedMethod)) {
-      if (settlementRows.length) {
+      const assignedRows = settlementRows.filter(
+        (row) => String(row.status || "").toUpperCase() === "ASSIGNED",
+      );
+      if (assignedRows.length) {
+        const retainedRow = assignedRows[0];
         await connection.execute(
-          `UPDATE settlement_history SET method = ?
-           WHERE sale_id = ? AND driver_id = ? AND status = 'ASSIGNED'`,
-          [requestedMethod, saleId, driver.id],
+          `UPDATE settlement_history
+           SET payment_id = ?, method = ?, amount = ?
+           WHERE id = ?`,
+          [primaryPaymentId, requestedMethod, correctedTotal, retainedRow.id],
+        );
+        await connection.execute(
+          `DELETE FROM settlement_history
+           WHERE sale_id = ? AND driver_id = ? AND status = 'ASSIGNED' AND id <> ?`,
+          [saleId, driver.id, retainedRow.id],
         );
       } else {
-        for (const payment of paymentRows) {
-          await connection.execute(
-            `INSERT INTO settlement_history
-              (agency_id, driver_id, sale_id, payment_id, method, amount, status, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, 'ASSIGNED', NOW())`,
-            [agencyId, driver.id, saleId, payment.id, requestedMethod, Number(payment.amount || 0)],
-          );
-        }
+        await connection.execute(
+          `INSERT INTO settlement_history
+            (agency_id, driver_id, sale_id, payment_id, method, amount, status, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'ASSIGNED', COALESCE(?, ?, NOW()))`,
+          [
+            agencyId,
+            driver.id,
+            saleId,
+            primaryPaymentId,
+            requestedMethod,
+            correctedTotal,
+            sale.delivered_at,
+            sale.created_at,
+          ],
+        );
       }
-    } else if (settlementRows.length) {
+    } else {
       await connection.execute(
         `DELETE FROM settlement_history
          WHERE sale_id = ? AND driver_id = ? AND status = 'ASSIGNED'`,
@@ -4377,7 +4608,7 @@ export const correctDriverSalePaymentMode = async (req, res) => {
     return res.status(200).json({
       success: true,
       message: "Payment mode corrected successfully",
-      data: { saleId, paymentMethod: requestedMethod },
+      data: { saleId, paymentMethod: requestedMethod, amount: correctedTotal },
     });
   } catch (error) {
     await connection.rollback();
@@ -4634,12 +4865,14 @@ export const getDriverDeliveryDetails = async (req, res) => {
         s.status AS sale_status,
         s.total_amount,
         s.transportation_charge,
+        s.transportation_charge_tax,
         s.payment_method,
         s.created_at,
         s.delivered_at,
 
         u.name AS customer_name,
         u.phone AS customer_phone,
+        u.customer_type AS customer_type,
 
         a.address,
 
@@ -4703,6 +4936,8 @@ export const getDriverDeliveryDetails = async (req, res) => {
           name: row.customer_name || "N/A",
           phone: row.customer_phone || "N/A",
           address: row.address || "N/A",
+          customerType: normalizeCustomerType(row.customer_type),
+          canReturnCylinder: canCustomerReturnCylinder(row.customer_type),
         },
 
         sales: {
@@ -4714,6 +4949,7 @@ export const getDriverDeliveryDetails = async (req, res) => {
           unitPrice: Number(row.item_price || row.product_price || 0),
           total: Number(row.total_amount || 0),
           transportationCharge: Number(row.transportation_charge || 0),
+          transportationChargeTax: Number(row.transportation_charge_tax || 0),
         },
 
         returnCylinder: {
@@ -5242,6 +5478,7 @@ export const findBookingCustomer = async (req, res) => {
         u.id,
         u.name,
         u.phone,
+        u.customer_type,
         a.id AS address_id,
         a.address
       FROM users u
@@ -5266,6 +5503,8 @@ export const findBookingCustomer = async (req, res) => {
       });
     }
 
+    const bookingCustomerType = normalizeCustomerType(rows[0].customer_type);
+
     return res.status(200).json({
       success: true,
       message: "Customer found",
@@ -5275,6 +5514,9 @@ export const findBookingCustomer = async (req, res) => {
           id: Number(rows[0].id),
           name: rows[0].name,
           phone: rows[0].phone,
+          customerType: bookingCustomerType,
+          customer_type: bookingCustomerType,
+          canReturnCylinder: canCustomerReturnCylinder(bookingCustomerType),
           addressId: rows[0].address_id ? Number(rows[0].address_id) : null,
           address: rows[0].address || "",
         },
@@ -5330,7 +5572,7 @@ export const createBookingCustomer = async (req, res) => {
 
     const [existingRows] = await connection.execute(
       `
-      SELECT id, name, phone
+      SELECT id, name, phone, customer_type
       FROM users
       WHERE phone = ?
         AND role = 'CUSTOMER'
@@ -5354,6 +5596,8 @@ export const createBookingCustomer = async (req, res) => {
 
       await connection.commit();
 
+      const existingType = normalizeCustomerType(existingRows[0].customer_type);
+
       return res.status(200).json({
         success: true,
         message: "Customer already exists",
@@ -5362,6 +5606,9 @@ export const createBookingCustomer = async (req, res) => {
             id: Number(existingRows[0].id),
             name: existingRows[0].name,
             phone: existingRows[0].phone,
+            customerType: existingType,
+            customer_type: existingType,
+            canReturnCylinder: canCustomerReturnCylinder(existingType),
             addressId: addressRows[0]?.id ? Number(addressRows[0].id) : null,
             address: addressRows[0]?.address || "",
           },
@@ -5377,12 +5624,13 @@ export const createBookingCustomer = async (req, res) => {
         name,
         phone,
         role,
+        customer_type,
         status,
         created_at
       )
-      VALUES (?, ?, ?, 'CUSTOMER', 'ACTIVE', NOW())
+      VALUES (?, ?, ?, 'CUSTOMER', ?, 'ACTIVE', NOW())
       `,
-      [agencyId || null, String(name).trim(), String(phone).trim()],
+      [agencyId || null, String(name).trim(), String(phone).trim(), CUSTOMER_TYPE.NEW],
     );
 
     const customerId = userResult.insertId;
@@ -5415,6 +5663,9 @@ export const createBookingCustomer = async (req, res) => {
           id: Number(customerId),
           name: String(name).trim(),
           phone: String(phone).trim(),
+          customerType: CUSTOMER_TYPE.NEW,
+          customer_type: CUSTOMER_TYPE.NEW,
+          canReturnCylinder: false,
           addressId: Number(addressResult.insertId),
           address: finalAddress,
         },

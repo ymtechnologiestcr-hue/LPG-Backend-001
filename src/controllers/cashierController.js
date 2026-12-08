@@ -6,6 +6,13 @@ import {
 import { syncTodaySnapshotWithLiveStock } from "../utils/stockLedger.js";
 import { resolvePublicMediaUrl } from "../utils/mediaUrl.js";
 import { toIstSql } from "../utils/sqlTimezone.js";
+import {
+  CUSTOMER_TYPE,
+  canCustomerReturnCylinder,
+  isCylinderProduct,
+  normalizeCustomerType,
+  promoteCustomerToExisting,
+} from "../utils/customerType.js";
 
 const cashierDayLog = {
   opening: null,
@@ -2967,12 +2974,14 @@ export const recordOfficeSale = async (req, res) => {
 
   try {
     const {
+      customer_id = null,
       customer_name,
       phone,
       address,
       items = [],
       payment_method: originalPaymentMethod = "CASH",
       payments = null,
+      empty_returned_qty = undefined,
     } = req.body;
     const payment_method =
       payments && payments.length > 0 ? "SPLIT" : originalPaymentMethod;
@@ -3015,9 +3024,10 @@ export const recordOfficeSale = async (req, res) => {
     const productPlaceholders = uniqueProductIds.map(() => "?").join(",");
     const [productRows] = await connection.query(
       `
-      SELECT id, name, type, price
+      SELECT p.id, p.name, p.type, p.price, c.name AS category_name
       FROM products p
-      WHERE id IN (${productPlaceholders})
+      LEFT JOIN categories c ON c.id = p.category_id
+      WHERE p.id IN (${productPlaceholders})
         AND ${getAgencyProductSqlFilter("p")}
       `,
       [...uniqueProductIds, ...getAgencyProductFilterParams(req.user.agency_id)],
@@ -3061,21 +3071,52 @@ export const recordOfficeSale = async (req, res) => {
       "CASHIER",
     );
 
-    let customerId = null;
+    let customerId = customer_id ? Number(customer_id) : null;
+    let resolvedCustomerType = CUSTOMER_TYPE.NEW;
 
-    if (phone) {
-      const [existingCustomers] = await connection.execute(
+    if (customerId && Number.isInteger(customerId) && customerId > 0) {
+      const [idMatchRows] = await connection.execute(
         `
-        SELECT id
+        SELECT id, customer_type
         FROM users
-        WHERE phone = ?
+        WHERE id = ? AND role = 'CUSTOMER' AND agency_id = ?
         LIMIT 1
         `,
-        [phone],
+        [customerId, req.user.agency_id],
+      );
+      if (idMatchRows.length) {
+        resolvedCustomerType = normalizeCustomerType(idMatchRows[0].customer_type);
+        await connection.execute(
+          `
+          UPDATE users
+          SET name = ?, updated_at = NOW()
+          WHERE id = ? AND role = 'CUSTOMER'
+          `,
+          [customer_name, customerId],
+        );
+      } else {
+        customerId = null;
+      }
+    } else {
+      customerId = null;
+    }
+
+    if (!customerId && phone) {
+      const [existingCustomers] = await connection.execute(
+        `
+        SELECT id, customer_type
+        FROM users
+        WHERE phone = ? AND role = 'CUSTOMER' AND agency_id = ?
+        LIMIT 1
+        `,
+        [phone, req.user.agency_id],
       );
 
       if (existingCustomers.length) {
         customerId = existingCustomers[0].id;
+        resolvedCustomerType = normalizeCustomerType(
+          existingCustomers[0].customer_type,
+        );
         await connection.execute(
           `
           UPDATE users
@@ -3091,12 +3132,13 @@ export const recordOfficeSale = async (req, res) => {
       const [customerResult] = await connection.execute(
         `
         INSERT INTO users
-          (name, phone, role, created_at, updated_at, agency_id)
-        VALUES (?, ?, 'CUSTOMER', NOW(), NOW(), ?)
+          (name, phone, role, customer_type, status, created_at, updated_at, agency_id)
+        VALUES (?, ?, 'CUSTOMER', ?, 'ACTIVE', NOW(), NOW(), ?)
         `,
-        [customer_name, phone || null, req.user.agency_id],
+        [customer_name, phone || null, CUSTOMER_TYPE.NEW, req.user.agency_id],
       );
       customerId = customerResult.insertId;
+      resolvedCustomerType = CUSTOMER_TYPE.NEW;
     }
 
     let addressId = null;
@@ -3125,30 +3167,93 @@ export const recordOfficeSale = async (req, res) => {
       addressId = addressResult.insertId;
     }
 
-    const totalQuantity = parsedItems.reduce(
-      (sum, item) => sum + item.quantity,
-      0,
-    );
+    const totalCylinderQty = parsedItems.reduce((sum, item) => {
+      const product = productMap.get(Number(item.product_id));
+      return sum + (isCylinderProduct(product) ? item.quantity : 0);
+    }, 0);
+    const hasCylinderPurchase = totalCylinderQty > 0;
+    const customerCanReturn = canCustomerReturnCylinder(resolvedCustomerType);
+
+    if (
+      empty_returned_qty !== undefined &&
+      empty_returned_qty !== null &&
+      String(empty_returned_qty).trim() !== ""
+    ) {
+      const explicitEmptyQty = Number(empty_returned_qty);
+      if (!Number.isFinite(explicitEmptyQty) || explicitEmptyQty < 0) {
+        await connection.rollback();
+        return res.status(400).json({
+          success: false,
+          message: "empty_returned_qty must be a valid non-negative number",
+        });
+      }
+      if (!customerCanReturn && explicitEmptyQty > 0) {
+        await connection.rollback();
+        return res.status(400).json({
+          success: false,
+          message:
+            "New customers have not purchased a cylinder before and cannot return empty cylinders on their first purchase.",
+        });
+      }
+    }
+
+    const parsedEmptyReturned =
+      empty_returned_qty !== undefined &&
+      empty_returned_qty !== null &&
+      String(empty_returned_qty).trim() !== ""
+        ? Number(empty_returned_qty)
+        : null;
+
+    let remainingEmptyToAllocate = !customerCanReturn
+      ? 0
+      : parsedEmptyReturned !== null && Number.isFinite(parsedEmptyReturned)
+      ? Math.max(0, Math.min(totalCylinderQty, parsedEmptyReturned))
+      : totalCylinderQty;
+
+    const itemEmptyAllocations = parsedItems.map((item) => {
+      const product = productMap.get(Number(item.product_id));
+      if (!customerCanReturn || !isCylinderProduct(product)) {
+        return 0;
+      }
+      const allocated = Math.min(item.quantity, remainingEmptyToAllocate);
+      remainingEmptyToAllocate -= allocated;
+      return allocated;
+    });
+
+    const totalEmptyReturned = itemEmptyAllocations.reduce((sum, qty) => sum + qty, 0);
+    const saleEmptyStatus =
+      totalEmptyReturned <= 0
+        ? "PENDING"
+        : totalCylinderQty > 0 && totalEmptyReturned >= totalCylinderQty
+        ? "DELIVERED"
+        : "PARTIAL_DELIVERED";
 
     const [saleResult] = await connection.execute(
       `
       INSERT INTO sales
         (customer_id, driver_id, address_id, total_amount, payment_method, status, created_at, assigned_at, updated_at, empty_cylinder_qty, empty_cylinder_status, sale_type, sales_from, agency_id)
-      VALUES (?, NULL, ?, ?, ?, 'DELIVERED', NOW(), NOW(), NOW(), ?, 'DELIVERED', 'SALE', 'CASHIER', ?)
+      VALUES (?, NULL, ?, ?, ?, 'DELIVERED', NOW(), NOW(), NOW(), ?, ?, 'SALE', 'CASHIER', ?)
       `,
-      [customerId, addressId, totalAmount, payment_method, totalQuantity, req.user.agency_id],
+      [customerId, addressId, totalAmount, payment_method, totalEmptyReturned, saleEmptyStatus, req.user.agency_id],
     );
 
     const saleId = saleResult.insertId;
 
     for (const [index, item] of parsedItems.entries()) {
       const sourceStockAreaId = deductedStockAreaIds[index] ?? null;
+      const itemEmptyQty = itemEmptyAllocations[index] || 0;
+      const itemEmptyStatus =
+        itemEmptyQty <= 0
+          ? "PENDING"
+          : itemEmptyQty >= item.quantity
+          ? "DELIVERED"
+          : "PARTIAL_DELIVERED";
 
       await connection.execute(
         `
         INSERT INTO sales_items
           (sale_id, product_id, quantity, price, status, delivered_qty, empty_cylinder_qty, empty_cylinder_status, defective_qty, agency_id)
-        VALUES (?, ?, ?, ?, 'DELIVERED', ?, ?, 'DELIVERED', 0, ?)
+        VALUES (?, ?, ?, ?, 'DELIVERED', ?, ?, ?, 0, ?)
         `,
         [
           saleId,
@@ -3156,7 +3261,8 @@ export const recordOfficeSale = async (req, res) => {
           item.quantity,
           item.price,
           item.quantity,
-          item.quantity,
+          itemEmptyQty,
+          itemEmptyStatus,
           req.user.agency_id,
         ],
       );
@@ -3189,27 +3295,29 @@ export const recordOfficeSale = async (req, res) => {
         ],
       );
 
-      // Auto-raise empty cylinder return request to godown manager with sold quantity.
-      await connection.execute(
-        `
-        INSERT INTO stock_transactions
-        (
-          product_id,
-          stock_area_id,
-          type,
-          quantity,
-          isApproved,
-          reference_id,
-          created_by,
-          driver_id,
-          stock_from,
-          is_defective,
-          agency_id
-        )
-        VALUES (?, NULL, 'EMPTY_RETURN', ?, 0, ?, ?, NULL, 'godown', 0, ?)
-        `,
-        [item.product_id, item.quantity, saleId, cashierUserId, req.user.agency_id],
-      );
+      // Only auto-raise an empty cylinder return request when empty cylinders were actually returned.
+      if (itemEmptyQty > 0) {
+        await connection.execute(
+          `
+          INSERT INTO stock_transactions
+          (
+            product_id,
+            stock_area_id,
+            type,
+            quantity,
+            isApproved,
+            reference_id,
+            created_by,
+            driver_id,
+            stock_from,
+            is_defective,
+            agency_id
+          )
+          VALUES (?, NULL, 'EMPTY_RETURN', ?, 0, ?, ?, NULL, 'godown', 0, ?)
+          `,
+          [item.product_id, itemEmptyQty, saleId, cashierUserId, req.user.agency_id],
+        );
+      }
     }
 
     if (payments && payments.length > 0) {
@@ -3297,6 +3405,10 @@ export const recordOfficeSale = async (req, res) => {
       );
     }
 
+    if (hasCylinderPurchase) {
+      await promoteCustomerToExisting(connection, customerId);
+    }
+
     await connection.commit();
 
     return res.status(201).json({
@@ -3306,6 +3418,10 @@ export const recordOfficeSale = async (req, res) => {
         saleId,
         totalAmount,
         customerId,
+        customerType: hasCylinderPurchase
+          ? CUSTOMER_TYPE.EXISTING
+          : resolvedCustomerType,
+        emptyReturnedQty: totalEmptyReturned,
       },
     });
   } catch (error) {
@@ -4397,6 +4513,7 @@ export const findCustomerForCashierApp = async (req, res) => {
         u.name,
         u.phone,
         u.email,
+        u.customer_type,
         (
           SELECT a.address
           FROM addresses a
@@ -4430,13 +4547,19 @@ export const findCustomerForCashierApp = async (req, res) => {
     return res.status(200).json({
       success: true,
       message: "Customers fetched successfully",
-      data: rows.map((row) => ({
-        id: Number(row.id),
-        name: row.name,
-        phone: row.phone,
-        email: row.email,
-        address: row.address || "",
-      })),
+      data: rows.map((row) => {
+        const customerType = normalizeCustomerType(row.customer_type);
+        return {
+          id: Number(row.id),
+          name: row.name,
+          phone: row.phone,
+          email: row.email,
+          address: row.address || "",
+          customerType,
+          customer_type: customerType,
+          canReturnCylinder: canCustomerReturnCylinder(customerType),
+        };
+      }),
     });
   } catch (error) {
     console.error("findCustomerForCashierApp error:", error);

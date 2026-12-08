@@ -43,7 +43,7 @@ export const bulkUploadCustomers = async (req, res) => {
         
         const consumerName = row["Consumer Name"] || row["Consumer_Name"] || "Unknown Customer";
         
-        userValues.push([consumerName, 'CUSTOMER', 'ACTIVE', consumerId, consumerNumber, req.user.agency_id]);
+        userValues.push([consumerName, 'CUSTOMER', 'EXISTING', 'ACTIVE', consumerId, consumerNumber, req.user.agency_id]);
         consumerNumbers.push(consumerNumber);
         
         rowDataMap[consumerNumber] = {
@@ -57,7 +57,7 @@ export const bulkUploadCustomers = async (req, res) => {
         try {
           // 1. Bulk insert users
           await db.query(
-            `INSERT INTO users (name, role, status, consumer_id, consumer_number, agency_id) VALUES ?`,
+            `INSERT INTO users (name, role, customer_type, status, consumer_id, consumer_number, agency_id) VALUES ?`,
             [userValues]
           );
           

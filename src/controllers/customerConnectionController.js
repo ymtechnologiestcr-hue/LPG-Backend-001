@@ -3,6 +3,11 @@ import {
   getAgencyProductFilterParams,
   getAgencyProductSqlFilter,
 } from "../utils/agencyStockScope.js";
+import {
+  CUSTOMER_TYPE,
+  canCustomerReturnCylinder,
+  normalizeCustomerType,
+} from "../utils/customerType.js";
 
 const toPositiveAmount = (value) => {
   const amount = Number(value);
@@ -198,10 +203,10 @@ export const createCustomerConnection = async (req, res) => {
     } else {
       const [userResult] = await connection.query(
         `
-        INSERT INTO users (name, phone, role, status, agency_id, consumer_number, consumer_id)
-        VALUES (?, ?, 'CUSTOMER', 'ACTIVE', ?, ?, ?)
+        INSERT INTO users (name, phone, role, customer_type, status, agency_id, consumer_number, consumer_id)
+        VALUES (?, ?, 'CUSTOMER', ?, 'ACTIVE', ?, ?, ?)
         `,
-        [String(customerName).trim(), String(mobileNumber).trim(), agencyId, finalConsumerNumber, finalConsumerId]
+        [String(customerName).trim(), String(mobileNumber).trim(), CUSTOMER_TYPE.NEW, agencyId, finalConsumerNumber, finalConsumerId]
       );
       userId = Number(userResult.insertId);
     }
@@ -316,6 +321,7 @@ export const getRecentCustomerConnections = async (req, res) => {
         u.name AS customer_name,
         u.phone AS phone,
         u.consumer_number AS consumer_number,
+        u.customer_type AS customer_type,
         cnc.product_details,
         cnc.product_id,
         COALESCE(p.name, '') AS product_name,
@@ -340,6 +346,7 @@ export const getRecentCustomerConnections = async (req, res) => {
         cnc.user_id,
         u.name,
         u.phone,
+        u.customer_type,
         cnc.product_details,
         cnc.product_id,
         p.name,
@@ -356,10 +363,16 @@ export const getRecentCustomerConnections = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      data: rows.map((row) => ({
-        ...row,
-        product_details: row.selected_products || row.product_details,
-      })),
+      data: rows.map((row) => {
+        const customerType = normalizeCustomerType(row.customer_type);
+        return {
+          ...row,
+          customer_type: customerType,
+          customerType,
+          canReturnCylinder: canCustomerReturnCylinder(customerType),
+          product_details: row.selected_products || row.product_details,
+        };
+      }),
     });
   } catch (error) {
     console.error("getRecentCustomerConnections error:", error);

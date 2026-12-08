@@ -1,4 +1,8 @@
 import db from "../config/db.js";
+import {
+  canCustomerReturnCylinder,
+  normalizeCustomerType,
+} from "../utils/customerType.js";
 
 const normalizeRequestStatus = (value) => {
   const text = String(value || "PENDING").toUpperCase();
@@ -40,7 +44,8 @@ export const searchCustomersDashboard = async (req, res) => {
         u.id,
         u.name,
         u.phone,
-        u.consumer_number AS consumer_number
+        u.consumer_number AS consumer_number,
+        u.customer_type AS customer_type
       FROM users u
       ${whereClause}
       ORDER BY u.created_at DESC, u.id DESC
@@ -50,7 +55,15 @@ export const searchCustomersDashboard = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      data: rows,
+      data: rows.map((row) => {
+        const customerType = normalizeCustomerType(row.customer_type);
+        return {
+          ...row,
+          customer_type: customerType,
+          customerType,
+          canReturnCylinder: canCustomerReturnCylinder(customerType),
+        };
+      }),
     });
   } catch (error) {
     console.error("searchCustomersDashboard error:", error);
@@ -84,6 +97,7 @@ export const getCustomerDashboardDetails = async (req, res) => {
         u.name,
         u.phone,
         u.consumer_number AS consumer_number,
+        u.customer_type AS customer_type,
         COALESCE(a.address, '') AS address
       FROM users u
       LEFT JOIN addresses a ON a.user_id = u.id AND a.is_default = 1
@@ -206,10 +220,18 @@ export const getCustomerDashboardDetails = async (req, res) => {
       .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
       .slice(0, 20);
 
+    const rawProfile = customerRows[0];
+    const profileCustomerType = normalizeCustomerType(rawProfile.customer_type);
+
     return res.status(200).json({
       success: true,
       data: {
-        profile: customerRows[0],
+        profile: {
+          ...rawProfile,
+          customer_type: profileCustomerType,
+          customerType: profileCustomerType,
+          canReturnCylinder: canCustomerReturnCylinder(profileCustomerType),
+        },
         complaintHistory: complaintRows.map((item) => ({
           id: item.id,
           issueType: String(item.issue_type || "").replaceAll("_", " "),
