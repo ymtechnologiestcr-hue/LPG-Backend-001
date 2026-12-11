@@ -4,6 +4,43 @@ import {
   getAgencyProductSqlFilter,
   resolveOrCreateAgencyStockAreaId,
 } from "./agencyStockScope.js";
+import { toIstSql } from "./sqlTimezone.js";
+
+/**
+ * Returns YYYY-MM-DD (IST) when this agency began operations.
+ * Dates earlier than this must report zero stock instead of bootstrapping from live stock.
+ */
+export const getAgencyOperationalStartDate = async (connection, agencyId) => {
+  const safeAgencyId = Number(agencyId || 1);
+  const [agencyRows] = await connection.query(
+    `
+    SELECT DATE_FORMAT(${toIstSql("created_at")}, '%Y-%m-%d') AS agency_start_date
+    FROM agencies
+    WHERE id = ?
+    LIMIT 1
+    `,
+    [safeAgencyId]
+  );
+
+  let startDate = agencyRows[0]?.agency_start_date || null;
+
+  const [txRows] = await connection.query(
+    `
+    SELECT MIN(DATE_FORMAT(${toIstSql("created_at")}, '%Y-%m-%d')) AS first_tx_date
+    FROM stock_transactions
+    WHERE agency_id = ?
+      AND type <> 'NEW_VALUE'
+    `,
+    [safeAgencyId]
+  );
+
+  const firstTxDate = txRows[0]?.first_tx_date || null;
+  if (firstTxDate && (!startDate || firstTxDate < startDate)) {
+    startDate = firstTxDate;
+  }
+
+  return startDate;
+};
 
 let dailyStockTableEnsured = false;
 
@@ -164,6 +201,11 @@ export const ensureDailyStockSnapshot = async (
     }
 
     const safeAgencyId = Number(agencyId || 1);
+    const operationalStartDate = await getAgencyOperationalStartDate(conn, safeAgencyId);
+    if (operationalStartDate && resolvedDate < operationalStartDate) {
+      return [];
+    }
+
     const areaIds = await resolveStockAreaIds(conn, safeAgencyId, stockAreaId);
 
     if (!areaIds.length) {
@@ -208,7 +250,7 @@ export const ensureDailyStockSnapshot = async (
         // Look for the most recent previous snapshot before resolvedDate
         const [prevSnapshots] = await conn.query(
           `
-          SELECT closing_stock, system_closing, empty_closing, system_empty_closing, snapshot_date, is_finalized, opening_stock, purchase_qty, sales_qty
+          SELECT closing_stock, system_closing, empty_closing, system_empty_closing, defective_qty, snapshot_date, is_finalized, opening_stock, purchase_qty, sales_qty
           FROM daily_stock_snapshots
           WHERE agency_id = ? AND stock_area_id = ? AND product_id = ? AND snapshot_date < ?
           ORDER BY snapshot_date DESC
@@ -221,6 +263,7 @@ export const ensureDailyStockSnapshot = async (
         let systemOpening = 0;
         let emptyOpening = 0;
         let systemEmptyOpening = 0;
+        let carriedDefectiveQty = 0;
 
         if (prevSnapshots.length > 0) {
           const prev = prevSnapshots[0];
@@ -228,11 +271,12 @@ export const ensureDailyStockSnapshot = async (
           systemOpening = Number(prev.system_closing || 0);
           emptyOpening = Number(prev.empty_closing || 0);
           systemEmptyOpening = Number(prev.system_empty_closing || 0);
+          carriedDefectiveQty = Math.max(Number(prev.defective_qty || 0), 0);
         } else {
           // Bootstrap / Day 1: Read current value in stock table
           const [stockRows] = await conn.query(
             `
-            SELECT quantity, system_quantity, empty_quantity, system_empty_quantity
+            SELECT quantity, system_quantity, empty_quantity, system_empty_quantity, defective_quantity
             FROM stock
             WHERE agency_id = ? AND stock_area_id = ? AND product_id = ?
             LIMIT 1
@@ -245,11 +289,12 @@ export const ensureDailyStockSnapshot = async (
             systemOpening = Math.max(Number(stockRows[0].system_quantity || 0), 0);
             emptyOpening = Math.max(Number(stockRows[0].empty_quantity || 0), 0);
             systemEmptyOpening = Math.max(Number(stockRows[0].system_empty_quantity || 0), 0);
+            carriedDefectiveQty = Math.max(Number(stockRows[0].defective_quantity || 0), 0);
           } else {
             // Fallback: check stock by product & agency if stock_area_id was unassigned
             const [fallbackStock] = await conn.query(
               `
-              SELECT quantity, system_quantity, empty_quantity, system_empty_quantity
+              SELECT quantity, system_quantity, empty_quantity, system_empty_quantity, defective_quantity
               FROM stock
               WHERE agency_id = ? AND product_id = ?
               LIMIT 1
@@ -261,6 +306,7 @@ export const ensureDailyStockSnapshot = async (
               systemOpening = Math.max(Number(fallbackStock[0].system_quantity || 0), 0);
               emptyOpening = Math.max(Number(fallbackStock[0].empty_quantity || 0), 0);
               systemEmptyOpening = Math.max(Number(fallbackStock[0].system_empty_quantity || 0), 0);
+              carriedDefectiveQty = Math.max(Number(fallbackStock[0].defective_quantity || 0), 0);
             }
           }
         }
@@ -293,7 +339,7 @@ export const ensureDailyStockSnapshot = async (
             system_empty_opening,
             system_empty_closing,
             is_finalized
-          ) VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?, 0)
+          ) VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, 0)
           ON DUPLICATE KEY UPDATE id = id
           `,
           [
@@ -302,6 +348,7 @@ export const ensureDailyStockSnapshot = async (
             prodId,
             resolvedDate,
             openingStock,
+            carriedDefectiveQty,
             emptyOpening,
             emptyClosing,
             closingStock,
