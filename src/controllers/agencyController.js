@@ -104,15 +104,25 @@ export const registerAgency = async (req, res) => {
       });
     }
 
-    // 3. Insert Agency
+    // 3. Insert Agency with sequential agency_number starting at #1
+    const [seqRows] = await connection.execute(
+      "SELECT COUNT(*) AS total_cnt, COALESCE(MAX(agency_number), 0) AS max_num FROM agencies FOR UPDATE",
+    );
+    const totalAgencies = Number(seqRows[0]?.total_cnt || 0);
+    const nextAgencyNumber = totalAgencies === 0 ? 1 : Number(seqRows[0]?.max_num || 0) + 1;
+    if (totalAgencies === 0) {
+      await connection.query("ALTER TABLE agencies AUTO_INCREMENT = 1");
+    }
+
     const [agencyResult] = await connection.execute(
       `
       INSERT INTO agencies (
-        agency_name, gst_number, phone_number, email_id, address, 
+        agency_number, agency_name, gst_number, phone_number, email_id, address, 
         state, district, pin_code, subscription_plan, terms_accepted, status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE')
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE')
       `,
       [
+        nextAgencyNumber,
         agency_name,
         gst_number,
         phone_number,
@@ -168,6 +178,8 @@ export const registerAgency = async (req, res) => {
       success: true,
       message: "Agency registered successfully! You can now log in.",
       agency_id: agencyId,
+      agency_number: nextAgencyNumber,
+      agencyNumber: nextAgencyNumber,
     });
   } catch (error) {
     await connection.rollback();

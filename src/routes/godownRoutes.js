@@ -13,6 +13,10 @@ import {
     approveStockOutLoad,
     getDefectiveLoads,
     createDefectiveLoad,
+    updateDefectiveLoad,
+    cancelDefectiveLoad,
+    reviewDefectiveLoad,
+    getGodownVehicles,
     getDeliveryDrivers,
     getDriverInHandStock,
     getDriverDayWiseSummary,
@@ -43,6 +47,10 @@ router.get("/stock-out-loads/:loadId", getStockOutLoadDetail);
 router.put("/stock-out-loads/:loadId/approve", approveStockOutLoad);
 router.get("/defective-loads", getDefectiveLoads);
 router.post("/defective-loads", createDefectiveLoad);
+router.put("/defective-loads/:referenceId", updateDefectiveLoad);
+router.put("/defective-loads/:referenceId/cancel", cancelDefectiveLoad);
+router.put("/defective-loads/:referenceId/review", reviewDefectiveLoad);
+router.get("/vehicles", getGodownVehicles);
 router.get("/delivery-drivers", getDeliveryDrivers);
 router.get("/delivery-drivers/in-hand-stock", getDriverInHandStock);
 router.get("/drivers/:driverId/day-wise-summary", getDriverDayWiseSummary);

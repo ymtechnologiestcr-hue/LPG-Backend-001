@@ -46,6 +46,7 @@ const normalizeUser = (user, driverId = null) => ({
   role: user.role,
   status: user.status,
   agency_id: user.agency_id ? Number(user.agency_id) : null,
+  agency_number: user.agency_number != null ? Number(user.agency_number) : (user.agency_id ? Number(user.agency_id) : null),
 });
 
 const saveOtpLog = async ({ userId, identifier, otp, stage }) => {
@@ -94,6 +95,7 @@ const getUserByIdentifier = async (identifier) => {
              u.role
            ) AS role,
            u.status, u.agency_id,
+           COALESCE(a.agency_number, a.id, u.agency_id) AS agency_number,
            COALESCE(a.agency_name, u.company_name) AS agency_name
     FROM users u
     LEFT JOIN user_job_profiles ujp ON u.id = ujp.user_id

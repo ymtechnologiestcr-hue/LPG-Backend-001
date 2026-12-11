@@ -356,13 +356,13 @@ export const getGodownDashboardData = async (req, res) => {
       WHERE st.driver_id IS NOT NULL
         AND COALESCE(st.isApproved, 0) = 0
         AND (st.agency_id = ? OR d.agency_id = ? OR u.agency_id = ?)
-        AND DATE(st.created_at) BETWEEN ? AND ?
+        AND DATE(st.created_at) <= ?
         AND st.type IN ('EMPTY_RETURN', 'PURCHASE_RETURN')
         AND (
           st.type <> 'EMPTY_RETURN'
           OR linked_sale.id IS NULL
         )
-    `, [req.user.agency_id, req.user.agency_id, req.user.agency_id, startDate, endDate]);
+    `, [req.user.agency_id, req.user.agency_id, req.user.agency_id, endDate]);
 
     const [recentActivityRows] = await db.execute(
       `
@@ -821,6 +821,7 @@ export const getStockInLoads = async (req, res) => {
     const [purchaseLoads] = await db.execute(`
       SELECT
         pl.id AS load_id,
+        COALESCE(pl.load_number, pl.id) AS load_number,
         DATE_FORMAT(pl.created_at, '%Y-%m-%d') AS load_date,
         pl.created_at,
         COALESCE(pl.total_quantity, SUM(pli.quantity), 0) AS total_quantity,
@@ -828,6 +829,7 @@ export const getStockInLoads = async (req, res) => {
         pl.invoice_number,
         pl.invoice_url,
         pt.id AS trip_id,
+        COALESCE(pt.trip_number, pt.id) AS trip_number,
         pt.status AS trip_status,
         pt.ended_at AS trip_ended_at,
         pu.id AS driver_id,
@@ -842,6 +844,7 @@ export const getStockInLoads = async (req, res) => {
       WHERE pl.agency_id = ? AND pl.status <> 'CANCELLED'
       GROUP BY
         pl.id,
+        pl.load_number,
         DATE_FORMAT(pl.created_at, '%Y-%m-%d'),
         pl.created_at,
         pl.total_quantity,
@@ -849,6 +852,7 @@ export const getStockInLoads = async (req, res) => {
         pl.invoice_number,
         pl.invoice_url,
         pt.id,
+        pt.trip_number,
         pt.status,
         pt.ended_at,
         pu.id,
@@ -864,6 +868,7 @@ export const getStockInLoads = async (req, res) => {
     const [txRows] = await db.execute(`
       SELECT
         COALESCE(st.reference_id, st.driver_id) AS load_id,
+        COALESCE(pl.load_number, COALESCE(st.reference_id, st.driver_id)) AS load_number,
         DATE_FORMAT(st.created_at, '%Y-%m-%d') AS load_date,
         MAX(st.created_at) AS created_at,
         SUM(st.quantity) AS total_quantity,
@@ -872,6 +877,7 @@ export const getStockInLoads = async (req, res) => {
         COALESCE(ujp.vehicle_number, d.vehicle_number, 'N/A') AS vehicle_number,
         COALESCE(pu.name, u.name, 'Unknown Driver') AS driver_name,
         pt.id AS trip_id,
+        COALESCE(pt.trip_number, pt.id) AS trip_number,
         pt.status AS trip_status,
         pt.ended_at AS trip_ended_at
       FROM stock_transactions st
@@ -884,6 +890,7 @@ export const getStockInLoads = async (req, res) => {
       WHERE st.type = 'PURCHASE' AND st.agency_id = ?
       GROUP BY
         COALESCE(st.reference_id, st.driver_id),
+        pl.load_number,
         DATE_FORMAT(st.created_at, '%Y-%m-%d'),
         d.id,
         ujp.vehicle_number,
@@ -891,6 +898,7 @@ export const getStockInLoads = async (req, res) => {
         pu.name,
         u.name,
         pt.id,
+        pt.trip_number,
         pt.status,
         pt.ended_at
       ORDER BY created_at DESC
@@ -913,21 +921,23 @@ export const getStockInLoads = async (req, res) => {
           : row.load_status === "PENDING"
           ? "WAITING_APPROVAL"
           : "IN_PROGRESS";
+      const displayLoadNumber = Number(row.load_number || row.load_id);
+      const displayTripNumber = row.trip_id ? Number(row.trip_number || row.trip_id) : null;
 
       result.push({
         id: row.load_id,
-        // Use the permanent purchase_loads primary key for the label. A
-        // position-based label changes whenever a newer trip is inserted.
-        load: `Load-${row.load_id}`,
+        loadNumber: displayLoadNumber,
+        load: `Load-${displayLoadNumber}`,
         date: row.load_date,
         driver_id: row.driver_id,
         driver: row.driver_name || "Unknown Driver",
-        invoice: row.invoice_number || `INV-${row.load_id}`,
+        invoice: row.invoice_number || `INV-${displayLoadNumber}`,
         vehicle: row.vehicle_number || "N/A",
         qty: Number(row.total_quantity || 0),
         status,
         rawStatus: row.load_status,
         tripId: row.trip_id || null,
+        tripNumber: displayTripNumber,
         tripStatus: row.trip_status || null,
         tripEndedAt: row.trip_ended_at || null,
         isTripActive,
@@ -950,15 +960,17 @@ export const getStockInLoads = async (req, res) => {
             : Number(row.isApproved) === 2
             ? "WAITING_APPROVAL"
             : "IN_PROGRESS";
+        const displayLoadNumber = Number(row.load_number || row.load_id);
+        const displayTripNumber = row.trip_id ? Number(row.trip_number || row.trip_id) : null;
 
         result.push({
           id: row.load_id,
-          // Legacy purchase transactions also need a stable label.
-          load: `Load-${row.load_id}`,
+          loadNumber: displayLoadNumber,
+          load: `Load-${displayLoadNumber}`,
           date: row.load_date,
           driver_id: row.driver_id,
           driver: row.driver_name || "Unknown Driver",
-          invoice: `INV-${row.load_id}`,
+          invoice: `INV-${displayLoadNumber}`,
           vehicle: row.vehicle_number || "N/A",
           qty: Number(row.total_quantity || 0),
           status,
@@ -1003,6 +1015,7 @@ export const getStockInLoadDetail = async (req, res) => {
         pli.product_id,
         pli.quantity,
         pl.id AS load_id,
+        COALESCE(pl.load_number, pl.id) AS load_number,
         pl.created_at,
         pl.status AS load_status,
         pl.invoice_url,
@@ -1010,6 +1023,7 @@ export const getStockInLoadDetail = async (req, res) => {
         pl.stock_area_id,
         pl.trip_id,
         pt.id AS pt_trip_id,
+        COALESCE(pt.trip_number, pt.id) AS trip_number,
         pt.status AS trip_status,
         pt.ended_at AS trip_ended_at,
         p.name AS product_name,
@@ -1038,6 +1052,8 @@ export const getStockInLoadDetail = async (req, res) => {
       );
 
       const tripId = loadRows[0].trip_id || loadRows[0].pt_trip_id || null;
+      const tripNumber = tripId ? Number(loadRows[0].trip_number || tripId) : null;
+      const loadNumber = Number(loadRows[0].load_number || loadId);
       const tripStatus = loadRows[0].trip_status || null;
       const tripEndedAt = loadRows[0].trip_ended_at || null;
       const isTripActive = Boolean(tripId && (tripStatus === "IN_PROGRESS" || !tripEndedAt));
@@ -1055,17 +1071,19 @@ export const getStockInLoadDetail = async (req, res) => {
         success: true,
         data: {
           id: loadId,
-          load: `Load-${loadId}`,
+          loadNumber,
+          load: `Load-${loadNumber}`,
           date: loadRows[0].created_at,
           driver: loadRows[0].driver_name || "Unknown Driver",
           vehicle: loadRows[0].vehicle_number || "N/A",
-          depot: "HP Gas Depot - Sector 12",
-          invoice: loadRows[0].invoice_number || `INV-${loadId}`,
+          depot: null,
+          invoice: loadRows[0].invoice_number || `INV-${loadNumber}`,
           invoiceImageUrl: resolvePublicMediaUrl(loadRows[0].invoice_url),
           qty: totalQty,
           status: mapStatus(loadRows[0].load_status),
           rawStatus: loadRows[0].load_status,
           tripId,
+          tripNumber,
           tripStatus,
           tripEndedAt,
           isTripActive,
@@ -1101,10 +1119,12 @@ export const getStockInLoadDetail = async (req, res) => {
 
         COALESCE(ujp.vehicle_number, d.vehicle_number, 'N/A') AS vehicle_number,
         COALESCE(pu.name, u.name, 'Unknown Driver') AS driver_name,
+        pl.load_number,
         pl.invoice_url,
         pl.invoice_number,
         pl.trip_id,
         pt.id AS pt_trip_id,
+        COALESCE(pt.trip_number, pt.id) AS trip_number,
         pt.status AS trip_status,
         pt.ended_at AS trip_ended_at
       FROM stock_transactions st
@@ -1137,6 +1157,8 @@ export const getStockInLoadDetail = async (req, res) => {
     );
 
     const tripId = rows[0].trip_id || rows[0].pt_trip_id || null;
+    const tripNumber = tripId ? Number(rows[0].trip_number || tripId) : null;
+    const loadNumber = Number(rows[0].load_number || loadId);
     const tripStatus = rows[0].trip_status || null;
     const tripEndedAt = rows[0].trip_ended_at || null;
     const isTripActive = Boolean(tripId && (tripStatus === "IN_PROGRESS" || !tripEndedAt));
@@ -1146,12 +1168,13 @@ export const getStockInLoadDetail = async (req, res) => {
       success: true,
       data: {
         id: loadId,
-        load: `Load-${loadId}`,
+        loadNumber,
+        load: `Load-${loadNumber}`,
         date: rows[0].created_at,
         driver: rows[0].driver_name,
         vehicle: rows[0].vehicle_number,
-        depot: "HP Gas Depot - Sector 12",
-        invoice: rows[0].invoice_number || `INV-${loadId}`,
+        depot: null,
+        invoice: rows[0].invoice_number || `INV-${loadNumber}`,
         invoiceImageUrl: resolvePublicMediaUrl(rows[0].invoice_url),
         qty: totalQty,
         status:
@@ -1519,21 +1542,53 @@ export const getCylinderProducts = async (req, res) => {
 
 export const getStockOutLoads = async (req, res) => {
   try {
-    const [rows] = await db.execute(`
+    const agencyId = req.user.agency_id;
+    const [rows] = await db.execute(
+      `
       SELECT
         COALESCE(st.reference_id, st.driver_id) AS load_id,
         DATE(st.created_at) AS load_date,
         MAX(st.created_at) AS created_at,
 
-        SUM(CASE WHEN st.type = 'EMPTY_RETURN' THEN st.quantity ELSE 0 END) AS empty_quantity,
-        SUM(CASE WHEN st.type = 'PURCHASE_RETURN' AND st.is_defective = 1 THEN st.quantity ELSE 0 END) AS defective_quantity,
+        SUM(CASE WHEN st.type = 'EMPTY_RETURN' AND COALESCE(st.is_defective, 0) = 0 THEN st.quantity ELSE 0 END) AS empty_quantity,
+        SUM(CASE WHEN COALESCE(st.is_defective, 0) = 1 THEN st.quantity ELSE 0 END) AS defective_quantity,
 
         MIN(st.isApproved) AS isApproved,
+
+        ecl.id AS ecl_id,
+        COALESCE(ecl.load_number, ecl.id) AS load_number,
+        ecl.erv_number,
+        ecl.vehicle_number AS ecl_vehicle_number,
+        ecl.status AS ecl_status,
+        ecl.purchase_manager_id,
+        pm.name AS purchase_driver_name,
+
+        (
+          SELECT pt2.id
+          FROM purchase_trips pt2
+          WHERE pt2.empty_load_id = ecl.id
+            AND pt2.status <> 'CANCELLED'
+          ORDER BY pt2.id DESC
+          LIMIT 1
+        ) AS trip_id,
+        (
+          SELECT COALESCE(pt2.trip_number, pt2.id)
+          FROM purchase_trips pt2
+          WHERE pt2.empty_load_id = ecl.id
+            AND pt2.status <> 'CANCELLED'
+          ORDER BY pt2.id DESC
+          LIMIT 1
+        ) AS trip_number,
 
         d.id AS driver_id,
         d.vehicle_number,
         u.name AS driver_name
       FROM stock_transactions st
+      LEFT JOIN empty_cylinder_loads ecl
+        ON ecl.id = st.reference_id
+       AND ecl.agency_id = st.agency_id
+       AND st.stock_from = 'godown'
+      LEFT JOIN users pm ON pm.id = ecl.purchase_manager_id
       LEFT JOIN drivers d ON d.id = st.driver_id
       LEFT JOIN users u ON u.id = d.user_id
       WHERE (
@@ -1547,36 +1602,56 @@ export const getStockOutLoads = async (req, res) => {
       GROUP BY
         COALESCE(st.reference_id, st.driver_id),
         DATE(st.created_at),
+        ecl.id,
+        ecl.load_number,
+        ecl.erv_number,
+        ecl.vehicle_number,
+        ecl.status,
+        ecl.purchase_manager_id,
+        pm.name,
         d.id,
         d.vehicle_number,
         u.name
       ORDER BY created_at DESC
-    `, [req.user.agency_id]);
+      `,
+      [agencyId]
+    );
 
     return res.json({
       success: true,
-      data: rows.map((row, index) => {
+      data: rows.map((row) => {
         const emptyQty = Number(row.empty_quantity || 0);
         const defectiveQty = Number(row.defective_quantity || 0);
+        const loadNumber = Number(row.load_number || row.load_id);
+        const eclStatus = row.ecl_id ? String(row.ecl_status || "PENDING").toUpperCase() : null;
+        const resolvedStatus = eclStatus
+          ? eclStatus
+          : Number(row.isApproved) === 1
+            ? "APPROVED"
+            : Number(row.isApproved) === 2
+              ? "CANCELLED"
+              : "PENDING";
 
         return {
           id: row.load_id,
-          load: `Load-${index + 1}`,
+          loadNumber,
+          load: `Load-${loadNumber}`,
           date: row.load_date,
           created_at: row.created_at,
-          driver_id: row.driver_id,
-          driver: row.driver_name || "Unknown Driver",
-          invoice: `DSP-${row.load_id}`,
-          vehicle: row.vehicle_number || "N/A",
+          driver_id: row.purchase_manager_id || row.driver_id || null,
+          purchaseManagerId: row.purchase_manager_id || null,
+          driver: row.purchase_driver_name || row.driver_name || "Unknown Driver",
+          invoice: row.erv_number || `DSP-${loadNumber}`,
+          ervNumber: row.erv_number || null,
+          vehicle: row.ecl_vehicle_number || row.vehicle_number || "N/A",
           qty: emptyQty + defectiveQty,
           empty_qty: emptyQty,
           defective_qty: defectiveQty,
-          status:
-            Number(row.isApproved) === 1
-              ? "APPROVED"
-              : Number(row.isApproved) === 2
-                ? "CANCELLED"
-                : "PENDING",
+          tripId: row.trip_id || null,
+          tripNumber: row.trip_number ? Number(row.trip_number) : null,
+          status: resolvedStatus,
+          canEdit: Boolean(row.ecl_id && eclStatus === "PENDING"),
+          canCancel: row.ecl_id ? eclStatus === "PENDING" : Number(row.isApproved) === 1,
         };
       }),
     });
@@ -1738,6 +1813,11 @@ export const createStockOutLoad = async (req, res) => {
           defectiveQty,
           req.user.agency_id
         );
+        try {
+          await syncTodaySnapshotWithLiveStock(connection, req.user.agency_id, productId);
+        } catch (e) {
+          console.warn("Could not sync defective snapshot in createStockOutLoad:", e.message);
+        }
       }
     }
 
@@ -1767,6 +1847,7 @@ export const createStockOutLoad = async (req, res) => {
 export const getStockOutLoadDetail = async (req, res) => {
   try {
     const { loadId } = req.params;
+    const agencyId = req.user.agency_id;
 
     const [rows] = await db.execute(
       `
@@ -1786,11 +1867,43 @@ export const getStockOutLoadDetail = async (req, res) => {
         p.type AS product_type,
         c.name AS category_name,
 
+        ecl.id AS ecl_id,
+        COALESCE(ecl.load_number, ecl.id) AS load_number,
+        ecl.erv_number,
+        ecl.vehicle_number AS ecl_vehicle_number,
+        ecl.status AS ecl_status,
+        ecl.purchase_manager_id,
+        ecl.invoice_url,
+        ecl.reject_reason,
+        pm.name AS purchase_driver_name,
+
+        (
+          SELECT pt2.id
+          FROM purchase_trips pt2
+          WHERE pt2.empty_load_id = ecl.id
+            AND pt2.status <> 'CANCELLED'
+          ORDER BY pt2.id DESC
+          LIMIT 1
+        ) AS trip_id,
+        (
+          SELECT COALESCE(pt2.trip_number, pt2.id)
+          FROM purchase_trips pt2
+          WHERE pt2.empty_load_id = ecl.id
+            AND pt2.status <> 'CANCELLED'
+          ORDER BY pt2.id DESC
+          LIMIT 1
+        ) AS trip_number,
+
         d.vehicle_number,
         u.name AS driver_name
       FROM stock_transactions st
       JOIN products p ON p.id = st.product_id
       LEFT JOIN categories c ON c.id = p.category_id
+      LEFT JOIN empty_cylinder_loads ecl
+        ON ecl.id = st.reference_id
+       AND ecl.agency_id = st.agency_id
+       AND st.stock_from = 'godown'
+      LEFT JOIN users pm ON pm.id = ecl.purchase_manager_id
       LEFT JOIN drivers d ON d.id = st.driver_id
       LEFT JOIN users u ON u.id = d.user_id
       WHERE COALESCE(st.reference_id, st.driver_id) = ?
@@ -1805,7 +1918,7 @@ export const getStockOutLoadDetail = async (req, res) => {
         )
       ORDER BY st.id ASC
       `,
-      [loadId, req.user.agency_id]
+      [loadId, agencyId]
     );
 
     if (!rows.length) {
@@ -1816,7 +1929,11 @@ export const getStockOutLoadDetail = async (req, res) => {
     }
 
     const emptyItems = rows
-      .filter((row) => row.transaction_type === "EMPTY_RETURN")
+      .filter(
+        (row) =>
+          row.transaction_type === "EMPTY_RETURN" &&
+          Number(row.is_defective || 0) === 0
+      )
       .map((row) => ({
         transaction_id: row.id,
         product_id: row.product_id,
@@ -1827,11 +1944,7 @@ export const getStockOutLoadDetail = async (req, res) => {
       }));
 
     const defectiveItems = rows
-      .filter(
-        (row) =>
-          row.transaction_type === "PURCHASE_RETURN" &&
-          Number(row.is_defective) === 1
-      )
+      .filter((row) => Number(row.is_defective || 0) === 1)
       .map((row) => ({
         transaction_id: row.id,
         product_id: row.product_id,
@@ -1851,25 +1964,40 @@ export const getStockOutLoadDetail = async (req, res) => {
       0
     );
 
+    const first = rows[0];
+    const loadNumber = Number(first.load_number || loadId);
+    const eclStatus = first.ecl_id ? String(first.ecl_status || "PENDING").toUpperCase() : null;
+    const resolvedStatus = eclStatus
+      ? eclStatus
+      : Number(first.isApproved) === 1
+        ? "APPROVED"
+        : Number(first.isApproved) === 2
+          ? "CANCELLED"
+          : "PENDING";
+
     return res.json({
       success: true,
       data: {
         id: loadId,
-        load: "Load-1",
-        date: rows[0].created_at,
-        driver: rows[0].driver_name || "Unknown Driver",
-        vehicle: rows[0].vehicle_number || "N/A",
-        depot: "HP Gas Depot - Sector 12",
-        invoice: `DSP-${loadId}`,
+        loadNumber,
+        load: `Load-${loadNumber}`,
+        date: first.created_at,
+        driver: first.purchase_driver_name || first.driver_name || "Unknown Driver",
+        purchaseManagerId: first.purchase_manager_id || null,
+        vehicle: first.ecl_vehicle_number || first.vehicle_number || "N/A",
+        depot: null,
+        ervNumber: first.erv_number || null,
+        invoice: first.erv_number || `DSP-${loadNumber}`,
+        invoiceImageUrl: resolvePublicMediaUrl(first.invoice_url),
+        notes: first.reject_reason || null,
+        tripId: first.trip_id || null,
+        tripNumber: first.trip_number ? Number(first.trip_number) : null,
         qty: emptyQty + defectiveQty,
         empty_qty: emptyQty,
         defective_qty: defectiveQty,
-        status:
-          Number(rows[0].isApproved) === 1
-            ? "APPROVED"
-            : Number(rows[0].isApproved) === 2
-              ? "CANCELLED"
-              : "PENDING",
+        status: resolvedStatus,
+        canEdit: Boolean(first.ecl_id && eclStatus === "PENDING"),
+        canCancel: first.ecl_id ? eclStatus === "PENDING" : Number(first.isApproved) === 1,
         items: emptyItems,
         defective_items: defectiveItems,
       },
@@ -1972,47 +2100,119 @@ export const approveStockOutLoad = async (req, res) => {
 };
 export const getDefectiveLoads = async (req, res) => {
   try {
+    const agencyId = req.user.agency_id;
     const { startDate, endDate } = resolveDateRange(req.query);
+    const hasExplicitDateRange = Boolean(req.query?.startDate && req.query?.endDate);
+
+    // Live carried-forward defective stock balance from the stock table
+    const [balanceRows] = await db.execute(
+      `
+      SELECT
+        p.id AS product_id,
+        p.name AS product_name,
+        p.type AS product_type,
+        c.name AS category_name,
+        COALESCE(SUM(s.defective_quantity), 0) AS defective_quantity
+      FROM products p
+      LEFT JOIN stock s ON s.product_id = p.id AND s.agency_id = ?
+      LEFT JOIN categories c ON c.id = p.category_id
+      WHERE ${getAgencyProductSqlFilter("p")}
+      GROUP BY p.id, p.name, p.type, c.name
+      HAVING COALESCE(SUM(s.defective_quantity), 0) > 0
+      ORDER BY p.type ASC, p.name ASC
+      `,
+      [agencyId, ...getAgencyProductFilterParams(agencyId)]
+    );
+
+    const defectiveBalanceItems = balanceRows.map((r) => ({
+      product_id: r.product_id,
+      product_name: r.product_name,
+      product_type: r.product_type,
+      category_name: r.category_name,
+      defective_quantity: Number(r.defective_quantity || 0),
+    }));
+
+    const totalDefectiveBalance = defectiveBalanceItems.reduce(
+      (sum, item) => sum + item.defective_quantity,
+      0
+    );
+    const domesticBalance = defectiveBalanceItems
+      .filter((i) => String(i.product_type || "").toUpperCase() !== "COMMERCIAL")
+      .reduce((sum, item) => sum + item.defective_quantity, 0);
+    const commercialBalance = defectiveBalanceItems
+      .filter((i) => String(i.product_type || "").toUpperCase() === "COMMERCIAL")
+      .reduce((sum, item) => sum + item.defective_quantity, 0);
+
+    const dateFilterSql = hasExplicitDateRange
+      ? "DATE(st.created_at) BETWEEN ? AND ?"
+      : "(COALESCE(st.isApproved, 0) = 0 OR DATE(st.created_at) BETWEEN ? AND ?)";
 
     const [rows] = await db.execute(
       `
       SELECT
+        st.id AS tx_id,
         COALESCE(st.reference_id, st.id) AS load_id,
         st.reference_id,
-        st.stock_from,
+        COALESCE(st.stock_from, CASE WHEN st.driver_id IS NOT NULL THEN 'driver' ELSE 'godown' END) AS stock_from,
+        st.isApproved,
+        st.driver_id,
+        st.product_id,
+        st.quantity,
+        st.created_at,
         DATE(st.created_at) AS load_date,
-        MAX(st.created_at) AS created_at,
-        SUM(st.quantity) AS total_quantity,
-
-        d.id AS driver_id,
+        p.name AS product_name,
+        p.type AS product_type,
         d.vehicle_number,
-        u.name AS driver_name,
-
-        GROUP_CONCAT(p.name SEPARATOR ', ') AS products
+        u.name AS driver_name
       FROM stock_transactions st
       JOIN products p ON p.id = st.product_id
       LEFT JOIN drivers d ON d.id = st.driver_id
       LEFT JOIN users u ON u.id = d.user_id
-      WHERE st.type = 'PURCHASE_RETURN'
-        AND COALESCE(st.is_defective, 0) = 1
-        AND st.stock_from != 'stock_out'
+      WHERE COALESCE(st.is_defective, 0) = 1
+        AND COALESCE(st.isApproved, 0) <> 2
+        AND st.type IN ('PURCHASE_RETURN', 'EMPTY_RETURN')
+        AND COALESCE(st.stock_from, '') <> 'stock_out'
+        AND NOT (st.type = 'EMPTY_RETURN' AND st.driver_id IS NULL)
         AND st.agency_id = ?
-        AND DATE(st.created_at) BETWEEN ? AND ?
-      GROUP BY
-        COALESCE(st.reference_id, st.id),
-        st.reference_id,
-        st.stock_from,
-        DATE(st.created_at),
-        d.id,
-        d.vehicle_number,
-        u.name
-      ORDER BY created_at DESC
+        AND ${dateFilterSql}
+      ORDER BY COALESCE(st.isApproved, 0) ASC, st.created_at DESC, st.id ASC
       `,
-      [req.user.agency_id, startDate, endDate]
+      [agencyId, startDate, endDate]
     );
 
-    const loads = rows.map((row) => {
-      const source = row.stock_from || "default";
+    const groupedMap = new Map();
+    for (const row of rows) {
+      const groupKey = `${row.reference_id || row.tx_id}:${row.stock_from}:${row.driver_id || "none"}`;
+      if (!groupedMap.has(groupKey)) {
+        groupedMap.set(groupKey, {
+          id: row.load_id,
+          referenceId: row.reference_id || row.tx_id,
+          stock_from: row.stock_from,
+          isApproved: Number(row.isApproved || 0),
+          driver_id: row.driver_id || null,
+          driver_name: row.driver_name || null,
+          created_at: row.created_at,
+          load_date: row.load_date,
+          items: [],
+          total_quantity: 0,
+        });
+      }
+      const entry = groupedMap.get(groupKey);
+      const qty = Number(row.quantity || 0);
+      entry.total_quantity += qty;
+      entry.items.push({
+        transaction_id: row.tx_id,
+        product_id: row.product_id,
+        item: row.product_name,
+        type: row.product_type,
+        quantity: qty,
+      });
+    }
+
+    const loads = Array.from(groupedMap.values()).map((row) => {
+      const source = row.stock_from || "godown";
+      const isPending = Number(row.isApproved || 0) === 0;
+      const isGodownLog = !row.driver_id && ["godown", "depot", "driver"].includes(source);
 
       let tag = "FOUND IN GODOWN";
       let title = "Godown Defective";
@@ -2022,22 +2222,23 @@ export const getDefectiveLoads = async (req, res) => {
 
       if (source === "depot") {
         tag = "FROM DEPOT LOAD";
-        title = `Load-${row.load_id}`;
+        title = `Load-${row.id}`;
         desc = "Found during depot unload";
         person = row.driver_name || "Depot";
         type = "depot";
-      }
-
-      if (source === "driver") {
-        tag = "DELIVERY BOY RETURN";
-        title = `Trip-DLV-${row.load_id}`;
-        desc = "Customer returned damaged cylinder";
+      } else if (source === "driver" || row.driver_id) {
+        tag = isPending ? "PENDING DRIVER DEFECTIVE" : "DELIVERY BOY RETURN";
+        title = `Trip-DLV-${row.id}`;
+        desc = isPending
+          ? "Driver marked cylinder defective - awaiting godown review"
+          : "Customer returned damaged cylinder";
         person = row.driver_name || "Driver";
         type = "delivery";
       }
 
       return {
-        id: row.load_id,
+        id: row.id,
+        referenceId: row.referenceId,
         title,
         tag,
         desc,
@@ -2050,27 +2251,36 @@ export const getDefectiveLoads = async (req, res) => {
         type,
         stock_from: source,
         date: row.load_date,
+        status: isPending ? "PENDING" : "APPROVED",
+        canReview: isPending,
+        canEdit: !isPending && isGodownLog,
+        canCancel: !isPending && isGodownLog,
+        items: row.items,
+        products: row.items.map((i) => `${i.item} x${i.quantity}`).join(", "),
       };
     });
 
     const summary = {
       depot: loads
-        .filter((x) => x.stock_from === "depot")
+        .filter((x) => x.stock_from === "depot" && x.status === "APPROVED")
         .reduce((sum, x) => sum + x.qty, 0),
-
       godown: loads
-        .filter((x) => x.stock_from === "godown")
+        .filter((x) => x.stock_from === "godown" && x.status === "APPROVED")
         .reduce((sum, x) => sum + x.qty, 0),
-
       delivery: loads
-        .filter((x) => x.stock_from === "driver")
+        .filter((x) => (x.stock_from === "driver" || x.type === "delivery") && x.status === "APPROVED")
         .reduce((sum, x) => sum + x.qty, 0),
+      totalBalance: totalDefectiveBalance,
+      domesticBalance,
+      commercialBalance,
+      pendingReviewCount: loads.filter((x) => x.canReview).length,
     };
 
     return res.json({
       success: true,
       data: {
         summary,
+        balanceItems: defectiveBalanceItems,
         loads,
       },
     });
@@ -2927,6 +3137,11 @@ export const createDriverAllocation = async (req, res) => {
 export const getReturnsToday = async (req, res) => {
   try {
     const { startDate, endDate } = resolveDateRange(req.query);
+    const hasExplicitDateRange = Boolean(req.query?.startDate || req.query?.endDate || req.query?.filter);
+    const datePredicate = hasExplicitDateRange
+      ? "DATE(st.created_at) BETWEEN ? AND ?"
+      : "DATE(st.created_at) <= ?";
+    const dateParams = hasExplicitDateRange ? [startDate, endDate] : [endDate];
     const agencyId = req.user?.agency_id || 1;
 
     const [drivers] = await db.execute(
@@ -2944,7 +3159,7 @@ export const getReturnsToday = async (req, res) => {
       WHERE st.driver_id IS NOT NULL
         AND st.isApproved = 0
         AND (st.agency_id = ? OR d.agency_id = ? OR u.agency_id = ?)
-        AND DATE(st.created_at) BETWEEN ? AND ?
+        AND ${datePredicate}
         AND st.type IN ('EMPTY_RETURN', 'PURCHASE_RETURN')
         AND (
           st.type <> 'EMPTY_RETURN'
@@ -2952,7 +3167,7 @@ export const getReturnsToday = async (req, res) => {
         )
       ORDER BY u.name ASC
       `,
-      [agencyId, agencyId, agencyId, startDate, endDate]
+      [agencyId, agencyId, agencyId, ...dateParams]
     );
 
     const [rows] = await db.execute(
@@ -2981,7 +3196,7 @@ export const getReturnsToday = async (req, res) => {
       WHERE st.driver_id IS NOT NULL
         AND st.isApproved = 0
         AND (st.agency_id = ? OR d.agency_id = ? OR u.agency_id = ?)
-        AND DATE(st.created_at) BETWEEN ? AND ?
+        AND ${datePredicate}
         AND st.type IN ('EMPTY_RETURN', 'PURCHASE_RETURN')
         AND (
           st.type <> 'EMPTY_RETURN'
@@ -2989,7 +3204,7 @@ export const getReturnsToday = async (req, res) => {
         )
       ORDER BY st.created_at DESC
       `,
-      [agencyId, agencyId, agencyId, startDate, endDate]
+      [agencyId, agencyId, agencyId, ...dateParams]
     );
 
     const data = drivers.map((driver) => {
@@ -3342,6 +3557,57 @@ export const cancelStockOutLoad = async (req, res) => {
 
     await connection.beginTransaction();
 
+    // 1. Modern empty_cylinder_loads dispatch: strictly cancelable ONLY while PENDING (before Purchase Driver accepts).
+    // Because stock is NOT deducted while PENDING, no stock rollback is needed or allowed.
+    const [eclRows] = await connection.execute(
+      `
+      SELECT id, status
+      FROM empty_cylinder_loads
+      WHERE id = ? AND agency_id = ?
+      FOR UPDATE
+      `,
+      [loadId, agencyId]
+    );
+
+    if (eclRows.length) {
+      const currentStatus = String(eclRows[0].status || "").toUpperCase();
+      if (currentStatus !== "PENDING") {
+        await connection.rollback();
+        return res.status(400).json({
+          success: false,
+          message: `Cannot cancel dispatch once status is ${currentStatus}. Only PENDING loads before driver acceptance can be cancelled.`,
+        });
+      }
+
+      await connection.execute(
+        `
+        UPDATE empty_cylinder_loads
+        SET status = 'CANCELLED'
+        WHERE id = ? AND agency_id = ?
+        `,
+        [loadId, agencyId]
+      );
+
+      await connection.execute(
+        `
+        UPDATE stock_transactions
+        SET isApproved = 2
+        WHERE reference_id = ?
+          AND agency_id = ?
+          AND stock_from = 'godown'
+          AND type = 'EMPTY_RETURN'
+        `,
+        [loadId, agencyId]
+      );
+
+      await connection.commit();
+      return res.json({
+        success: true,
+        message: "Empty return dispatch cancelled successfully",
+      });
+    }
+
+    // 2. Legacy stock_transactions fallback (when no empty_cylinder_loads record exists)
     const [rows] = await connection.execute(
       `
       SELECT
@@ -3354,21 +3620,23 @@ export const cancelStockOutLoad = async (req, res) => {
         agency_id
       FROM stock_transactions
       WHERE COALESCE(reference_id, driver_id) = ?
+        AND agency_id = ?
         AND stock_from IN ('godown', 'stock_out')
         AND isApproved = 1
         AND (
           type = 'EMPTY_RETURN'
           OR (type = 'PURCHASE_RETURN' AND is_defective = 1)
         )
+      FOR UPDATE
       `,
-      [loadId]
+      [loadId, agencyId]
     );
 
     if (!rows.length) {
       await connection.rollback();
       return res.status(404).json({
         success: false,
-        message: "No approved stock out load found to cancel",
+        message: "No cancellable stock out load found",
       });
     }
 
@@ -3381,6 +3649,7 @@ export const cancelStockOutLoad = async (req, res) => {
         await increaseStock(connection, {
           productId,
           emptyQuantity: qty,
+          systemEmptyQuantity: qty,
         }, rowAgencyId);
       }
 
@@ -3390,6 +3659,12 @@ export const cancelStockOutLoad = async (req, res) => {
           defectiveQuantity: qty,
         }, rowAgencyId);
       }
+
+      try {
+        await syncTodaySnapshotWithLiveStock(connection, rowAgencyId, productId);
+      } catch (e) {
+        console.warn("Could not sync snapshot in cancelStockOutLoad:", e.message);
+      }
     }
 
     await connection.execute(
@@ -3397,6 +3672,7 @@ export const cancelStockOutLoad = async (req, res) => {
       UPDATE stock_transactions
       SET isApproved = 2
       WHERE COALESCE(reference_id, driver_id) = ?
+        AND agency_id = ?
         AND stock_from IN ('godown', 'stock_out')
         AND isApproved = 1
         AND (
@@ -3404,7 +3680,7 @@ export const cancelStockOutLoad = async (req, res) => {
           OR (type = 'PURCHASE_RETURN' AND is_defective = 1)
         )
       `,
-      [loadId]
+      [loadId, agencyId]
     );
 
     await connection.commit();
@@ -3740,6 +4016,456 @@ export const approveCommercialDriverBooking = async (req, res) => {
     return res.status(500).json({
       success: false,
       message: "Failed to approve booking",
+      error: error.message,
+    });
+  } finally {
+    connection.release();
+  }
+};
+
+export const getGodownVehicles = async (req, res) => {
+  try {
+    const agencyId = req.user.agency_id;
+
+    // Backfill distinct vehicle numbers assigned on agency drivers into vehicles table so dropdown stays populated
+    await db.execute(
+      `
+      INSERT INTO vehicles (agency_id, driver_id, vehicle_number, is_active, created_at, updated_at)
+      SELECT ?, MIN(d.id), UPPER(TRIM(d.vehicle_number)), 1, NOW(), NOW()
+      FROM drivers d
+      WHERE (d.agency_id = ? OR EXISTS (SELECT 1 FROM users u WHERE u.id = d.user_id AND u.agency_id = ?))
+        AND d.vehicle_number IS NOT NULL
+        AND TRIM(d.vehicle_number) <> ''
+        AND UPPER(TRIM(d.vehicle_number)) <> 'N/A'
+        AND NOT EXISTS (
+          SELECT 1
+          FROM vehicles v
+          WHERE v.agency_id = ?
+            AND UPPER(TRIM(v.vehicle_number)) = UPPER(TRIM(d.vehicle_number))
+        )
+      GROUP BY UPPER(TRIM(d.vehicle_number))
+      `,
+      [agencyId, agencyId, agencyId, agencyId]
+    );
+
+    const [rows] = await db.execute(
+      `
+      SELECT
+        v.id,
+        v.vehicle_number,
+        v.vehicle_type,
+        v.is_active,
+        u.name AS driver_name,
+        u.phone AS driver_phone
+      FROM vehicles v
+      LEFT JOIN drivers d ON d.id = v.driver_id
+      LEFT JOIN users u ON u.id = d.user_id
+      WHERE v.agency_id = ?
+        AND COALESCE(v.is_active, 1) = 1
+      ORDER BY v.vehicle_number ASC, v.id ASC
+      `,
+      [agencyId]
+    );
+
+    return res.json({
+      success: true,
+      data: rows.map((row) => ({
+        id: row.id,
+        vehicleNumber: String(row.vehicle_number || "").trim(),
+        driverName: row.driver_name || null,
+        driverPhone: row.driver_phone || null,
+        capacity: null,
+        status: Number(row.is_active ?? 1) === 1 ? "ACTIVE" : "INACTIVE",
+      })),
+    });
+  } catch (error) {
+    console.error("getGodownVehicles error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to load agency vehicles",
+      error: error.message,
+    });
+  }
+};
+
+export const updateDefectiveLoad = async (req, res) => {
+  const connection = await db.getConnection();
+  try {
+    const { referenceId } = req.params;
+    const { items = [] } = req.body;
+    const agencyId = req.user.agency_id;
+
+    const validItems = Array.isArray(items)
+      ? items
+          .map((item) => ({
+            productId: Number(item.product_id || item.productId || 0),
+            quantity: Number(item.quantity || 0),
+          }))
+          .filter((item) => item.productId > 0 && item.quantity > 0)
+      : [];
+
+    if (!validItems.length) {
+      return res.status(400).json({
+        success: false,
+        message: "At least one product with valid defective quantity is required",
+      });
+    }
+
+    await connection.beginTransaction();
+
+    const [existingRows] = await connection.execute(
+      `
+      SELECT id, product_id, quantity, isApproved, stock_from, driver_id, created_at
+      FROM stock_transactions
+      WHERE reference_id = ?
+        AND agency_id = ?
+        AND type = 'PURCHASE_RETURN'
+        AND COALESCE(is_defective, 0) = 1
+        AND COALESCE(stock_from, '') <> 'stock_out'
+      FOR UPDATE
+      `,
+      [referenceId, agencyId]
+    );
+
+    if (!existingRows.length) {
+      await connection.rollback();
+      return res.status(404).json({
+        success: false,
+        message: "Defective entry not found",
+      });
+    }
+
+    if (Number(existingRows[0].isApproved) === 2) {
+      await connection.rollback();
+      return res.status(400).json({
+        success: false,
+        message: "Cancelled defective entry cannot be edited",
+      });
+    }
+
+    if (existingRows[0].driver_id != null && Number(existingRows[0].isApproved) === 1) {
+      await connection.rollback();
+      return res.status(400).json({
+        success: false,
+        message: "Approved driver defective return cannot be edited",
+      });
+    }
+
+    const touchedProducts = new Set();
+    const isAlreadyAppliedToStock = Number(existingRows[0].isApproved) === 1;
+    const stockFrom = existingRows[0].stock_from || "godown";
+    const consumesSellableOnApply = stockFrom === "godown";
+
+    if (isAlreadyAppliedToStock) {
+      for (const oldRow of existingRows) {
+        const pid = Number(oldRow.product_id);
+        const oldQty = Number(oldRow.quantity || 0);
+        touchedProducts.add(pid);
+        await consumeStockMetric(connection, pid, "defective_quantity", oldQty, agencyId);
+        if (consumesSellableOnApply) {
+          await increaseStock(connection, { productId: pid, quantity: oldQty }, agencyId);
+        }
+      }
+    }
+
+    for (const item of validItems) {
+      touchedProducts.add(item.productId);
+      if (isAlreadyAppliedToStock && consumesSellableOnApply) {
+        const availableQty = await getAvailableStockForUpdate(
+          connection,
+          item.productId,
+          agencyId
+        );
+        if (item.quantity > availableQty) {
+          await connection.rollback();
+          return res.status(400).json({
+            success: false,
+            message: `Only ${availableQty} available stock cylinder(s) for product ${item.productId}`,
+          });
+        }
+      }
+    }
+
+    await connection.execute(
+      `
+      DELETE FROM stock_transactions
+      WHERE reference_id = ?
+        AND agency_id = ?
+        AND type = 'PURCHASE_RETURN'
+        AND COALESCE(is_defective, 0) = 1
+        AND COALESCE(stock_from, '') <> 'stock_out'
+      `,
+      [referenceId, agencyId]
+    );
+
+    const approvedFlag = Number(existingRows[0].isApproved || 0);
+    const driverId = existingRows[0].driver_id || null;
+    const createdBy = req.user?.id || null;
+
+    for (const item of validItems) {
+      if (isAlreadyAppliedToStock && consumesSellableOnApply) {
+        await consumeStockQuantity(connection, item.productId, item.quantity, agencyId);
+      }
+
+      await connection.execute(
+        `
+        INSERT INTO stock_transactions
+        (
+          product_id,
+          stock_area_id,
+          type,
+          quantity,
+          isApproved,
+          reference_id,
+          driver_id,
+          created_by,
+          is_defective,
+          stock_from,
+          agency_id
+        )
+        VALUES (?, ?, 'PURCHASE_RETURN', ?, ?, ?, ?, ?, 1, ?, ?)
+        `,
+        [
+          item.productId,
+          null,
+          item.quantity,
+          approvedFlag,
+          referenceId,
+          driverId,
+          createdBy,
+          stockFrom,
+          agencyId,
+        ]
+      );
+
+      if (isAlreadyAppliedToStock) {
+        await increaseStock(
+          connection,
+          { productId: item.productId, defectiveQuantity: item.quantity },
+          agencyId
+        );
+      }
+    }
+
+    for (const pid of touchedProducts) {
+      try {
+        await syncTodaySnapshotWithLiveStock(connection, agencyId, pid);
+      } catch (e) {
+        console.warn("Could not sync defective snapshot in updateDefectiveLoad:", e.message);
+      }
+    }
+
+    await connection.commit();
+    return res.json({
+      success: true,
+      message: "Defective entry updated successfully",
+    });
+  } catch (error) {
+    await connection.rollback();
+    console.error("updateDefectiveLoad error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to update defective entry",
+      error: error.message,
+    });
+  } finally {
+    connection.release();
+  }
+};
+
+export const cancelDefectiveLoad = async (req, res) => {
+  const connection = await db.getConnection();
+  try {
+    const { referenceId } = req.params;
+    const agencyId = req.user.agency_id;
+
+    await connection.beginTransaction();
+
+    const [rows] = await connection.execute(
+      `
+      SELECT id, product_id, quantity, isApproved, stock_from, driver_id
+      FROM stock_transactions
+      WHERE reference_id = ?
+        AND agency_id = ?
+        AND type = 'PURCHASE_RETURN'
+        AND COALESCE(is_defective, 0) = 1
+        AND COALESCE(stock_from, '') <> 'stock_out'
+      FOR UPDATE
+      `,
+      [referenceId, agencyId]
+    );
+
+    if (!rows.length) {
+      await connection.rollback();
+      return res.status(404).json({
+        success: false,
+        message: "Defective entry not found",
+      });
+    }
+
+    if (Number(rows[0].isApproved) === 2) {
+      await connection.rollback();
+      return res.status(400).json({
+        success: false,
+        message: "Defective entry is already cancelled",
+      });
+    }
+
+    if (rows[0].driver_id != null && Number(rows[0].isApproved) === 1) {
+      await connection.rollback();
+      return res.status(400).json({
+        success: false,
+        message: "Approved driver defective return cannot be cancelled here",
+      });
+    }
+
+    const wasApplied = Number(rows[0].isApproved) === 1;
+    const consumesSellableOnApply = rows[0].stock_from === "godown";
+
+    if (wasApplied) {
+      for (const row of rows) {
+        const pid = Number(row.product_id);
+        const qty = Number(row.quantity || 0);
+        await consumeStockMetric(connection, pid, "defective_quantity", qty, agencyId);
+        if (consumesSellableOnApply) {
+          await increaseStock(connection, { productId: pid, quantity: qty }, agencyId);
+        }
+        try {
+          await syncTodaySnapshotWithLiveStock(connection, agencyId, pid);
+        } catch (e) {
+          console.warn("Could not sync defective snapshot in cancelDefectiveLoad:", e.message);
+        }
+      }
+    }
+
+    await connection.execute(
+      `
+      UPDATE stock_transactions
+      SET isApproved = 2
+      WHERE reference_id = ?
+        AND agency_id = ?
+        AND type = 'PURCHASE_RETURN'
+        AND COALESCE(is_defective, 0) = 1
+        AND COALESCE(stock_from, '') <> 'stock_out'
+      `,
+      [referenceId, agencyId]
+    );
+
+    await connection.commit();
+    return res.json({
+      success: true,
+      message: "Defective entry cancelled successfully",
+    });
+  } catch (error) {
+    await connection.rollback();
+    console.error("cancelDefectiveLoad error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to cancel defective entry",
+      error: error.message,
+    });
+  } finally {
+    connection.release();
+  }
+};
+
+export const reviewDefectiveLoad = async (req, res) => {
+  const connection = await db.getConnection();
+  try {
+    const { referenceId } = req.params;
+    const { action = "APPROVE" } = req.body;
+    const normalizedAction = String(action || "APPROVE").trim().toUpperCase();
+    const agencyId = req.user.agency_id;
+
+    if (!["APPROVE", "REJECT"].includes(normalizedAction)) {
+      return res.status(400).json({
+        success: false,
+        message: "action must be APPROVE or REJECT",
+      });
+    }
+
+    await connection.beginTransaction();
+
+    const [rows] = await connection.execute(
+      `
+      SELECT id, product_id, quantity, isApproved, driver_id
+      FROM stock_transactions
+      WHERE (reference_id = ? OR id = ?)
+        AND agency_id = ?
+        AND COALESCE(is_defective, 0) = 1
+        AND type IN ('PURCHASE_RETURN', 'EMPTY_RETURN')
+      FOR UPDATE
+      `,
+      [referenceId, referenceId, agencyId]
+    );
+
+    if (!rows.length) {
+      await connection.rollback();
+      return res.status(404).json({
+        success: false,
+        message: "Pending defective item not found",
+      });
+    }
+
+    const pendingRows = rows.filter((r) => Number(r.isApproved || 0) === 0);
+    if (!pendingRows.length) {
+      await connection.rollback();
+      return res.status(400).json({
+        success: false,
+        message: "This defective return has already been reviewed",
+      });
+    }
+
+    const rowIds = pendingRows.map((r) => Number(r.id));
+    const placeholders = rowIds.map(() => "?").join(", ");
+
+    if (normalizedAction === "APPROVE") {
+      await connection.execute(
+        `
+        UPDATE stock_transactions
+        SET isApproved = 1
+        WHERE id IN (${placeholders})
+          AND agency_id = ?
+        `,
+        [...rowIds, agencyId]
+      );
+
+      for (const row of pendingRows) {
+        const pid = Number(row.product_id);
+        const qty = Number(row.quantity || 0);
+        await increaseStock(connection, { productId: pid, defectiveQuantity: qty }, agencyId);
+        try {
+          await syncTodaySnapshotWithLiveStock(connection, agencyId, pid);
+        } catch (e) {
+          console.warn("Could not sync snapshot in reviewDefectiveLoad:", e.message);
+        }
+      }
+    } else {
+      await connection.execute(
+        `
+        UPDATE stock_transactions
+        SET isApproved = 2
+        WHERE id IN (${placeholders})
+          AND agency_id = ?
+        `,
+        [...rowIds, agencyId]
+      );
+    }
+
+    await connection.commit();
+    return res.json({
+      success: true,
+      message:
+        normalizedAction === "APPROVE"
+          ? "Defective return approved and added to defective stock"
+          : "Defective return rejected",
+    });
+  } catch (error) {
+    await connection.rollback();
+    console.error("reviewDefectiveLoad error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to review defective return",
       error: error.message,
     });
   } finally {

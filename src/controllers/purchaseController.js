@@ -94,13 +94,24 @@ const formatTripStatus = (status) => {
   }
 };
 
+const allocateNextSequence = async (connection, table, column, agencyId) => {
+  const [rows] = await connection.query(
+    `SELECT COALESCE(MAX(${column}), 0) + 1 AS next_num FROM ${table} WHERE agency_id = ? FOR UPDATE`,
+    [Number(agencyId || 1)],
+  );
+  return Number(rows[0]?.next_num || 1);
+};
+
 const getFirstPurchaseManager = async (connection, agencyId, preferredUserId = null) => {
   if (preferredUserId) {
     const [rows] = await connection.query(
       `
-      SELECT id, name, company_name, phone
-      FROM users
-      WHERE id = ? AND role = 'PURCHASE_MANAGER' AND agency_id = ?
+      SELECT u.id, u.name, u.company_name, u.phone,
+             COALESCE(a.agency_name, u.company_name) AS agency_name,
+             COALESCE(a.agency_number, a.id, u.agency_id) AS agency_number
+      FROM users u
+      LEFT JOIN agencies a ON a.id = u.agency_id
+      WHERE u.id = ? AND u.role = 'PURCHASE_MANAGER' AND u.agency_id = ?
       `,
       [preferredUserId, agencyId]
     );
@@ -109,10 +120,13 @@ const getFirstPurchaseManager = async (connection, agencyId, preferredUserId = n
 
   const [rows] = await connection.query(
     `
-    SELECT id, name, company_name, phone
-    FROM users
-    WHERE role = 'PURCHASE_MANAGER' AND agency_id = ?
-    ORDER BY id ASC
+    SELECT u.id, u.name, u.company_name, u.phone,
+           COALESCE(a.agency_name, u.company_name) AS agency_name,
+           COALESCE(a.agency_number, a.id, u.agency_id) AS agency_number
+    FROM users u
+    LEFT JOIN agencies a ON a.id = u.agency_id
+    WHERE u.role = 'PURCHASE_MANAGER' AND u.agency_id = ?
+    ORDER BY u.id ASC
     LIMIT 1
     `,
     [agencyId]
@@ -189,10 +203,13 @@ const getTripOverview = async (connection, tripId, agencyId) => {
     "empty_load_id"
   );
 
+  const hasTripNumber = await hasPurchaseTripColumn(connection, "trip_number");
+
   const [tripRows] = await connection.query(
     `
     SELECT
       pt.id,
+      ${hasTripNumber ? "COALESCE(pt.trip_number, pt.id)" : "pt.id"} AS trip_number,
       pt.purchase_manager_id,
       pt.stock_area_id,
       pt.odometer_reading,
@@ -224,6 +241,7 @@ const getTripOverview = async (connection, tripId, agencyId) => {
     `
     SELECT
       pl.id,
+      COALESCE(pl.load_number, pl.id) AS load_number,
       pl.product_type,
       pl.invoice_url,
       pl.invoice_source,
@@ -235,7 +253,7 @@ const getTripOverview = async (connection, tripId, agencyId) => {
     FROM purchase_loads pl
     LEFT JOIN purchase_load_items pli ON pli.load_id = pl.id
     WHERE pl.trip_id = ?
-    GROUP BY pl.id, pl.product_type, pl.invoice_url, pl.invoice_source, pl.invoice_number, pl.total_quantity, pl.status, pl.created_at
+    GROUP BY pl.id, pl.load_number, pl.product_type, pl.invoice_url, pl.invoice_source, pl.invoice_number, pl.total_quantity, pl.status, pl.created_at
     ORDER BY pl.created_at DESC, pl.id DESC
     `,
     [tripId],
@@ -275,6 +293,7 @@ const getTripOverview = async (connection, tripId, agencyId) => {
       `
       SELECT
         ecl.id,
+        COALESCE(ecl.load_number, ecl.id) AS load_number,
         ecl.vehicle_number,
         ecl.erv_number,
         ecl.status,
@@ -285,12 +304,15 @@ const getTripOverview = async (connection, tripId, agencyId) => {
         assigner.name AS assigned_by_name,
         COALESCE(SUM(ecli.quantity), 0) AS total_qty,
         COALESCE(SUM(CASE WHEN ecli.category = 'DOMESTIC' THEN ecli.quantity ELSE 0 END), 0) AS domestic_qty,
-        COALESCE(SUM(CASE WHEN ecli.category = 'COMMERCIAL' THEN ecli.quantity ELSE 0 END), 0) AS commercial_qty
+        COALESCE(SUM(CASE WHEN ecli.category = 'COMMERCIAL' THEN ecli.quantity ELSE 0 END), 0) AS commercial_qty,
+        COALESCE(SUM(ecli.defective_quantity), 0) AS total_defective_qty,
+        COALESCE(SUM(CASE WHEN ecli.category = 'DOMESTIC' THEN ecli.defective_quantity ELSE 0 END), 0) AS domestic_defective_qty,
+        COALESCE(SUM(CASE WHEN ecli.category = 'COMMERCIAL' THEN ecli.defective_quantity ELSE 0 END), 0) AS commercial_defective_qty
       FROM empty_cylinder_loads ecl
       LEFT JOIN users assigner ON assigner.id = ecl.assigned_by
       LEFT JOIN empty_cylinder_load_items ecli ON ecli.load_id = ecl.id
       WHERE ecl.id = ?
-      GROUP BY ecl.id, ecl.vehicle_number, ecl.erv_number, ecl.status,
+      GROUP BY ecl.id, ecl.load_number, ecl.vehicle_number, ecl.erv_number, ecl.status,
         ecl.invoice_url, ecl.dispatched_at, ecl.accepted_at, ecl.completed_at,
         assigner.name
       `,
@@ -301,6 +323,7 @@ const getTripOverview = async (connection, tripId, agencyId) => {
       const row = emptyRows[0];
       emptyLoad = {
         id: Number(row.id),
+        loadNumber: Number(row.load_number || row.id),
         vehicleNumber: row.vehicle_number || "N/A",
         ervNumber: row.erv_number || null,
         assignedBy: row.assigned_by_name || "Godown",
@@ -312,12 +335,16 @@ const getTripOverview = async (connection, tripId, agencyId) => {
         totalQuantity: Number(row.total_qty || 0),
         domesticQuantity: Number(row.domestic_qty || 0),
         commercialQuantity: Number(row.commercial_qty || 0),
+        totalDefectiveQuantity: Number(row.total_defective_qty || 0),
+        domesticDefectiveQuantity: Number(row.domestic_defective_qty || 0),
+        commercialDefectiveQuantity: Number(row.commercial_defective_qty || 0),
       };
     }
   }
 
   return {
     id: trip.id,
+    tripNumber: Number(trip.trip_number || trip.id),
     tripType,
     emptyLoadId: trip.empty_load_id ? Number(trip.empty_load_id) : null,
     emptyLoad,
@@ -336,6 +363,7 @@ const getTripOverview = async (connection, tripId, agencyId) => {
     endedAt: trip.ended_at,
     loads: loadRows.map((row) => ({
       id: row.id,
+      loadNumber: Number(row.load_number || row.id),
       productType: row.product_type,
       invoiceUrl: resolvePublicMediaUrl(row.invoice_url),
       invoiceSource: row.invoice_source,
@@ -395,7 +423,9 @@ export const getPurchaseBootstrap = async (req, res) => {
         manager: {
           id: manager.id,
           name: manager.name,
-          companyName: manager.company_name,
+          companyName: manager.agency_name || manager.company_name,
+          agencyName: manager.agency_name || manager.company_name,
+          agencyNumber: manager.agency_number != null ? Number(manager.agency_number) : null,
           phone: manager.phone,
           vehicleLabel: "TN 09 AB 1234 - 14T Truck",
         },
@@ -477,6 +507,7 @@ export const getPurchaseDashboard = async (req, res) => {
       `
       SELECT
         pt.id,
+        COALESCE(pt.trip_number, pt.id) AS trip_number,
         pt.status,
         pt.started_at,
         (
@@ -527,6 +558,7 @@ export const getPurchaseDashboard = async (req, res) => {
         activeTrip,
         recentTrips: recentRows.map((row) => ({
           id: row.id,
+          tripNumber: Number(row.trip_number || row.id),
           loads: Number(row.loads_count || 0),
           expenses: Number(row.expenses_count || 0),
           status: formatTripStatus(row.status),
@@ -602,12 +634,18 @@ export const startPurchaseTrip = async (req, res) => {
     }
 
     const resolvedOdometerImageUrl = resolvePublicMediaUrl(odometerImageUrl);
+    const nextTripNumber = await allocateNextSequence(
+      connection,
+      "purchase_trips",
+      "trip_number",
+      req.user.agency_id,
+    );
     const [result] = await connection.query(
       `
-      INSERT INTO purchase_trips (purchase_manager_id, stock_area_id, odometer_reading, odometer_image_url, status, agency_id)
-      VALUES (?, ?, ?, ?, 'IN_PROGRESS', ?)
+      INSERT INTO purchase_trips (purchase_manager_id, trip_number, stock_area_id, odometer_reading, odometer_image_url, status, agency_id)
+      VALUES (?, ?, ?, ?, ?, 'IN_PROGRESS', ?)
       `,
-      [parsedUserId, parsedStockAreaId, parsedOdometer, resolvedOdometerImageUrl, req.user.agency_id],
+      [parsedUserId, nextTripNumber, parsedStockAreaId, parsedOdometer, resolvedOdometerImageUrl, req.user.agency_id],
     );
 
     return res.status(201).json({
@@ -747,14 +785,22 @@ export const startEmptyCylinderTrip = async (req, res) => {
       });
     }
 
+    const nextTripNumber = await allocateNextSequence(
+      connection,
+      "purchase_trips",
+      "trip_number",
+      req.user.agency_id,
+    );
+
     const [result] = await connection.query(
       `
       INSERT INTO purchase_trips
-        (purchase_manager_id, stock_area_id, odometer_reading, odometer_image_url, status, trip_type, empty_load_id, agency_id)
-      VALUES (?, ?, ?, ?, 'IN_PROGRESS', 'EMPTY', ?, ?)
+        (purchase_manager_id, trip_number, stock_area_id, odometer_reading, odometer_image_url, status, trip_type, empty_load_id, agency_id)
+      VALUES (?, ?, ?, ?, ?, 'IN_PROGRESS', 'EMPTY', ?, ?)
       `,
       [
         parsedUserId,
+        nextTripNumber,
         DEFAULT_PURCHASE_STOCK_AREA_ID,
         parsedOdometer,
         resolvePublicMediaUrl(odometerImageUrl),
@@ -901,9 +947,11 @@ export const getPurchaseTrips = async (req, res) => {
       `
       SELECT
         pt.id,
+        COALESCE(pt.trip_number, pt.id) AS trip_number,
         pt.status,
         pt.trip_type,
         pt.empty_load_id,
+        ecl.load_number AS empty_load_number,
         pt.odometer_reading,
         ${hasEndOdometerReading ? "pt.end_odometer_reading" : "NULL"} AS end_odometer_reading,
         ${hasEndOdometerImage ? "pt.end_odometer_image_url" : "NULL"} AS end_odometer_image_url,
@@ -929,7 +977,7 @@ export const getPurchaseTrips = async (req, res) => {
         CASE
           WHEN pt.trip_type = 'EMPTY'
             THEN (
-              SELECT COALESCE(SUM(ecli.quantity), 0)
+              SELECT COALESCE(SUM(ecli.quantity + COALESCE(ecli.defective_quantity, 0)), 0)
               FROM empty_cylinder_load_items ecli
               WHERE ecli.load_id = pt.empty_load_id
             )
@@ -940,6 +988,15 @@ export const getPurchaseTrips = async (req, res) => {
               AND pl.status <> 'CANCELLED'
           )
         END AS total_cylinders,
+        CASE
+          WHEN pt.trip_type = 'EMPTY'
+            THEN (
+              SELECT COALESCE(SUM(COALESCE(ecli.defective_quantity, 0)), 0)
+              FROM empty_cylinder_load_items ecli
+              WHERE ecli.load_id = pt.empty_load_id
+            )
+          ELSE 0
+        END AS total_defective_cylinders,
         (
           SELECT COALESCE(SUM(e.amount), 0)
           FROM expenses e
@@ -948,6 +1005,7 @@ export const getPurchaseTrips = async (req, res) => {
             AND (pt.ended_at IS NULL OR e.created_at <= pt.ended_at)
         ) AS total_expenses
       FROM purchase_trips pt
+      LEFT JOIN empty_cylinder_loads ecl ON ecl.id = pt.empty_load_id
       WHERE pt.purchase_manager_id = ? AND pt.agency_id = ?
       ORDER BY pt.started_at DESC, pt.id DESC
       `,
@@ -958,12 +1016,18 @@ export const getPurchaseTrips = async (req, res) => {
       success: true,
       data: rows.map((row) => ({
         id: row.id,
+        tripNumber: Number(row.trip_number || row.id),
         tripType:
           String(row.trip_type || TRIP_TYPE.CYLINDER).toUpperCase() ===
           TRIP_TYPE.EMPTY
             ? TRIP_TYPE.EMPTY
             : TRIP_TYPE.CYLINDER,
         emptyLoadId: row.empty_load_id ? Number(row.empty_load_id) : null,
+        emptyLoadNumber: row.empty_load_number
+          ? Number(row.empty_load_number)
+          : row.empty_load_id
+          ? Number(row.empty_load_id)
+          : null,
         status: formatTripStatus(row.status),
         startKm: Number(row.odometer_reading || 0),
         endKm:
@@ -975,6 +1039,7 @@ export const getPurchaseTrips = async (req, res) => {
         endedAt: row.ended_at,
         loadsCount: Number(row.loads_count || 0),
         totalCylinders: Number(row.total_cylinders || 0),
+        totalDefectiveCylinders: Number(row.total_defective_cylinders || 0),
         expensesCount: Number(row.expenses_count || 0),
         totalExpenses: Number(row.total_expenses || 0),
       })),
@@ -1008,7 +1073,9 @@ export const getPurchaseLoads = async (req, res) => {
       `
       SELECT
         pl.id,
+        COALESCE(pl.load_number, pl.id) AS load_number,
         pl.trip_id,
+        COALESCE(pt.trip_number, pt.id) AS trip_number,
         pl.product_type,
         pl.invoice_url,
         pl.invoice_source,
@@ -1022,7 +1089,7 @@ export const getPurchaseLoads = async (req, res) => {
       JOIN purchase_trips pt ON pt.id = pl.trip_id
       LEFT JOIN purchase_load_items pli ON pli.load_id = pl.id
       WHERE pt.purchase_manager_id = ? AND pt.agency_id = ?
-      GROUP BY pl.id, pl.trip_id, pl.product_type, pl.invoice_url, pl.invoice_source, pl.invoice_number, pl.total_quantity, pl.status, pl.created_at, pt.status
+      GROUP BY pl.id, pl.load_number, pl.trip_id, pt.trip_number, pl.product_type, pl.invoice_url, pl.invoice_source, pl.invoice_number, pl.total_quantity, pl.status, pl.created_at, pt.status
       ORDER BY pl.created_at DESC, pl.id DESC
       `,
       [userId, req.user.agency_id],
@@ -1032,7 +1099,9 @@ export const getPurchaseLoads = async (req, res) => {
       success: true,
       data: rows.map((row) => ({
         id: row.id,
+        loadNumber: Number(row.load_number || row.id),
         tripId: row.trip_id,
+        tripNumber: Number(row.trip_number || row.trip_id),
         productType: row.product_type,
         invoiceUrl: resolvePublicMediaUrl(row.invoice_url),
         invoiceSource: row.invoice_source,
@@ -1073,7 +1142,9 @@ export const getPurchaseLoadDetail = async (req, res) => {
       `
       SELECT
         pl.id,
+        COALESCE(pl.load_number, pl.id) AS load_number,
         pl.trip_id,
+        COALESCE(pt.trip_number, pt.id) AS trip_number,
         pl.product_type,
         pl.invoice_url,
         pl.invoice_source,
@@ -1109,7 +1180,9 @@ export const getPurchaseLoadDetail = async (req, res) => {
       success: true,
       data: {
         id: rows[0].id,
+        loadNumber: Number(rows[0].load_number || rows[0].id),
         tripId: rows[0].trip_id,
+        tripNumber: Number(rows[0].trip_number || rows[0].trip_id),
         productType: rows[0].product_type,
         invoiceUrl: resolvePublicMediaUrl(rows[0].invoice_url),
         invoiceSource: rows[0].invoice_source,
@@ -1271,13 +1344,21 @@ export const createPurchaseLoad = async (req, res) => {
     );
     const loadProductType = derivePurchaseLoadType(productRows);
 
+    const nextLoadNumber = await allocateNextSequence(
+      connection,
+      "purchase_loads",
+      "load_number",
+      req.user.agency_id,
+    );
+
     const [loadResult] = await connection.query(
       `
-      INSERT INTO purchase_loads (trip_id, created_by, stock_area_id, product_type, total_quantity, status, agency_id)
-      VALUES (?, ?, ?, ?, ?, 'DRAFT', ?)
+      INSERT INTO purchase_loads (trip_id, load_number, created_by, stock_area_id, product_type, total_quantity, status, agency_id)
+      VALUES (?, ?, ?, ?, ?, ?, 'DRAFT', ?)
       `,
       [
         parsedTripId,
+        nextLoadNumber,
         parsedCreatedBy,
         effectiveStockAreaId,
         loadProductType,
@@ -1577,7 +1658,9 @@ const getPurchaseLoadDetailData = async (connection, loadId, agencyId) => {
     `
     SELECT
       pl.id,
+      COALESCE(pl.load_number, pl.id) AS load_number,
       pl.trip_id,
+      COALESCE(pt.trip_number, pt.id) AS trip_number,
       pl.product_type,
       pl.invoice_url,
       pl.invoice_source,
@@ -1608,7 +1691,9 @@ const getPurchaseLoadDetailData = async (connection, loadId, agencyId) => {
 
   return {
     id: rows[0].id,
+    loadNumber: Number(rows[0].load_number || rows[0].id),
     tripId: rows[0].trip_id,
+    tripNumber: Number(rows[0].trip_number || rows[0].trip_id),
     productType: rows[0].product_type,
     invoiceUrl: resolvePublicMediaUrl(rows[0].invoice_url),
     invoiceSource: rows[0].invoice_source,
@@ -1806,10 +1891,10 @@ export const attachPurchaseLoadInvoice = async (req, res) => {
       });
     }
 
-    if (rows[0].status === "APPROVED" || rows[0].status === "CANCELLED") {
+    if (rows[0].status !== "DRAFT") {
       return res.status(400).json({
         success: false,
-        message: "This load cannot be submitted again",
+        message: "This load has already been submitted or closed",
       });
     }
 
@@ -1998,15 +2083,11 @@ export const submitPurchaseTrip = async (req, res) => {
       });
     }
 
-    if (
-      !["IN_PROGRESS", "WAITING_APPROVAL", "APPROVED"].includes(
-        tripRows[0].status,
-      )
-    ) {
+    if (tripRows[0].status !== "IN_PROGRESS") {
       await connection.rollback();
       return res.status(400).json({
         success: false,
-        message: "Trip is not in a valid state for end odometer submission",
+        message: "Trip has already been submitted or closed",
       });
     }
 
@@ -2030,11 +2111,20 @@ export const submitPurchaseTrip = async (req, res) => {
         return res.status(404).json({ success: false, message: "Empty cylinder load not found" });
       }
 
-      // Complete the empty cylinder load
-      await connection.query(
-        `UPDATE empty_cylinder_loads SET status = 'COMPLETED', completed_at = NOW(), invoice_url = COALESCE(?, invoice_url) WHERE id = ?`,
-        [resolvedInvoiceUrl, parsedEmptyLoadId]
+      const completion = await completeEmptyLoadInTransaction(
+        connection,
+        parsedEmptyLoadId,
+        resolvedInvoiceUrl,
+        req.user.agency_id
       );
+
+      if (!completion.ok) {
+        await connection.rollback();
+        return res.status(400).json({
+          success: false,
+          message: completion.message,
+        });
+      }
 
       const nextTripStatus = "COMPLETED"; // Empty trips complete immediately
       if (hasEndOdometerReading && hasEndOdometerImage) {
@@ -2125,7 +2215,7 @@ export const submitPurchaseTrip = async (req, res) => {
     return res.json({
       success: true,
       message: "Trip submitted for approval successfully",
-      data: await getTripOverview(connection, tripId),
+      data: await getTripOverview(connection, tripId, req.user.agency_id),
     });
   } catch (error) {
     await connection.rollback();
@@ -2265,7 +2355,8 @@ export const submitEmptyCylinderTrip = async (req, res) => {
     const completion = await completeEmptyLoadInTransaction(
       connection,
       trip.empty_load_id,
-      resolvedInvoiceUrl
+      resolvedInvoiceUrl,
+      req.user.agency_id
     );
 
     if (!completion.ok) {
@@ -2281,7 +2372,7 @@ export const submitEmptyCylinderTrip = async (req, res) => {
     return res.json({
       success: true,
       message: "Empty cylinder trip completed successfully",
-      data: await getTripOverview(connection, tripId),
+      data: await getTripOverview(connection, tripId, req.user.agency_id),
     });
   } catch (error) {
     await connection.rollback();

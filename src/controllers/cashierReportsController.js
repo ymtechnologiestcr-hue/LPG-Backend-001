@@ -433,6 +433,7 @@ export const getCashierTotalCollectionReport = async (req, res) => {
       LEFT JOIN users du ON du.id = d.user_id
       WHERE s.agency_id = ?
         AND s.created_at BETWEEN ? AND ?
+        AND (s.status IN ('DELIVERED', 'COMPLETED') OR (s.status = 'ASSIGNED' AND s.customer_id IS NOT NULL))
         AND (
           s.payment_method = 'ONLINE' OR
           EXISTS (SELECT 1 FROM payments pm WHERE pm.sale_id = s.id AND pm.type = 'COMPANY' AND pm.status = 'SUCCESS')

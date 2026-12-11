@@ -95,6 +95,15 @@ const parseReportDateRange = (req) => {
       label: "This Month",
       isSingleDay: false,
     };
+  } else if (timeframe === "all") {
+    return {
+      start: "2000-01-01 00:00:00",
+      end: `${todayStr} 23:59:59`,
+      startDate: "2000-01-01",
+      endDate: todayStr,
+      label: "All Time",
+      isSingleDay: false,
+    };
   }
 
   return {
@@ -165,7 +174,7 @@ export const getOwnerSalesDetailedReport = async (req, res) => {
       LEFT JOIN users du ON du.id = d.user_id
       WHERE s.agency_id = ?
         AND s.created_at BETWEEN ? AND ?
-        AND s.status IN ('DELIVERED', 'COMPLETED', 'ASSIGNED')
+        AND (s.status IN ('DELIVERED', 'COMPLETED') OR (s.status = 'ASSIGNED' AND s.customer_id IS NOT NULL))
         ${filterSql}
       ORDER BY s.created_at DESC, si.id ASC
       `,
@@ -179,8 +188,18 @@ export const getOwnerSalesDetailedReport = async (req, res) => {
 
     let domesticTotals = { totalQty: 0, totalTaxable: 0, totalCgst: 0, totalSgst: 0, totalAmount: 0 };
     let commercialTotals = { totalQty: 0, totalTaxable: 0, totalCgst: 0, totalSgst: 0, totalAmount: 0 };
-    let onlineTotals = { totalQty: 0, totalAmount: 0 };
-    let creditTotals = { totalQty: 0, totalAmount: 0, totalReceived: 0, totalPending: 0 };
+    let onlineTotals = { totalQty: 0, totalTaxable: 0, totalGst: 0, totalAmount: 0 };
+    let creditTotals = {
+      totalQty: 0,
+      totalDeliveredStock: 0,
+      totalEmptyStock: 0,
+      totalInHandStock: 0,
+      totalTaxable: 0,
+      totalGst: 0,
+      totalAmount: 0,
+      totalReceived: 0,
+      totalPending: 0,
+    };
 
     for (const r of rows) {
       const isCommercial = r.product_type === "COMMERCIAL";
@@ -190,12 +209,21 @@ export const getOwnerSalesDetailedReport = async (req, res) => {
       const qty = Number(r.total_quantity || 0);
       const rate = Number(r.unit_rate || 0);
       const totalSalesValue = rate * qty;
+      const gstRate = isCommercial ? 18 : 5;
+      const taxableVal = Math.round((totalSalesValue / (1 + gstRate / 100)) * 100) / 100;
+      const halfRate = gstRate / 200;
+      const cgstVal = Math.round((taxableVal * halfRate) * 100) / 100;
+      const sgstVal = Math.round((taxableVal * halfRate) * 100) / 100;
+      const gstVal = Math.round((cgstVal + sgstVal) * 100) / 100;
 
       if (isCredit) {
         // 4. Credit Sales Report
         const received = Number(r.amount_received || 0);
         const pending = Number(r.pending_amount !== undefined ? r.pending_amount : (totalSalesValue - received));
         const status = r.credit_status || (pending <= 0 ? "Paid" : received > 0 ? "Partially Paid" : "Pending");
+        const deliveredStock = qty;
+        const emptyStock = Number(r.empty_cylinder_qty || 0);
+        const inHandStock = deliveredStock - emptyStock;
 
         const record = {
           saleId: r.sale_id,
@@ -207,7 +235,15 @@ export const getOwnerSalesDetailedReport = async (req, res) => {
           category: isCommercial ? "Commercial" : "Domestic",
           itemName: r.item_name,
           refillQuantity: qty,
-          emptyCylinderReturned: Number(r.empty_cylinder_qty || 0),
+          emptyCylinderReturned: emptyStock,
+          deliveredStock,
+          emptyStock,
+          inHandStock,
+          gstRate,
+          taxableValue: taxableVal,
+          cgst: cgstVal,
+          sgst: sgstVal,
+          gstAmount: gstVal,
           totalSalesAmount: totalSalesValue,
           amountReceived: received,
           pendingAmount: Math.max(0, pending),
@@ -215,6 +251,11 @@ export const getOwnerSalesDetailedReport = async (req, res) => {
         };
         creditSales.push(record);
         creditTotals.totalQty += qty;
+        creditTotals.totalDeliveredStock += deliveredStock;
+        creditTotals.totalEmptyStock += emptyStock;
+        creditTotals.totalInHandStock += inHandStock;
+        creditTotals.totalTaxable += taxableVal;
+        creditTotals.totalGst += gstVal;
         creditTotals.totalAmount += totalSalesValue;
         creditTotals.totalReceived += received;
         creditTotals.totalPending += Math.max(0, pending);
@@ -227,14 +268,22 @@ export const getOwnerSalesDetailedReport = async (req, res) => {
           deliveryBoyName: r.delivery_boy_name,
           customerName: r.customer_name,
           consumerNumber: r.consumer_number,
+          category: isCommercial ? "Commercial" : "Domestic",
           itemName: r.item_name,
           quantity: qty,
+          gstRate,
+          taxableValue: taxableVal,
+          cgst: cgstVal,
+          sgst: sgstVal,
+          gstAmount: gstVal,
           paymentMode: "Online / Direct Portal",
           totalAmount: totalSalesValue,
           paymentStatus: r.status === "DELIVERED" ? "Completed" : "Successful",
         };
         onlineSales.push(record);
         onlineTotals.totalQty += qty;
+        onlineTotals.totalTaxable += taxableVal;
+        onlineTotals.totalGst += gstVal;
         onlineTotals.totalAmount += totalSalesValue;
       } else if (isCommercial) {
         // 2. Commercial Cylinder Sales Report - 18% GST (CGST 9% + SGST 9%)
@@ -298,7 +347,8 @@ export const getOwnerSalesDetailedReport = async (req, res) => {
       [agencyId]
     );
     const [products] = await connection.query(
-      `SELECT id, name, type, price FROM products ORDER BY type DESC, name ASC`
+      `SELECT p.id, p.name, p.type, p.price FROM products p WHERE ${getAgencyProductSqlFilter("p")} ORDER BY p.type DESC, p.name ASC`,
+      getAgencyProductFilterParams(agencyId)
     );
     const [customers] = await connection.query(
       `SELECT id, name, consumer_number FROM users WHERE agency_id = ? AND role = 'CUSTOMER' ORDER BY name ASC`,
@@ -334,6 +384,8 @@ export const getOwnerSalesDetailedReport = async (req, res) => {
           items: onlineSales,
           totals: {
             totalQty: onlineTotals.totalQty,
+            totalTaxable: Math.round(onlineTotals.totalTaxable * 100) / 100,
+            totalGst: Math.round(onlineTotals.totalGst * 100) / 100,
             totalAmount: Math.round(onlineTotals.totalAmount * 100) / 100,
           },
         },
@@ -341,6 +393,11 @@ export const getOwnerSalesDetailedReport = async (req, res) => {
           items: creditSales,
           totals: {
             totalQty: creditTotals.totalQty,
+            totalDeliveredStock: creditTotals.totalDeliveredStock,
+            totalEmptyStock: creditTotals.totalEmptyStock,
+            totalInHandStock: creditTotals.totalInHandStock,
+            totalTaxable: Math.round(creditTotals.totalTaxable * 100) / 100,
+            totalGst: Math.round(creditTotals.totalGst * 100) / 100,
             totalAmount: Math.round(creditTotals.totalAmount * 100) / 100,
             totalReceived: Math.round(creditTotals.totalReceived * 100) / 100,
             totalPending: Math.round(creditTotals.totalPending * 100) / 100,
@@ -388,13 +445,13 @@ export const getOwnerDriverManagement = async (req, res) => {
       [agencyId]
     );
 
-    // Fetch all active products
+    // Fetch all agency-scoped products
     const [products] = await connection.query(
-      `SELECT id, name, type FROM products ORDER BY type DESC, name ASC`
+      `SELECT p.id, p.name, p.type FROM products p WHERE ${getAgencyProductSqlFilter("p")} ORDER BY p.type DESC, p.name ASC`,
+      getAgencyProductFilterParams(agencyId)
     );
 
-    // 1. Daily cylinder allocation per driver for the selected date range
-    // Check if Godown Manager allocated cylinders for the driver
+    // 1. Range-scoped cylinder allocation per driver for the selected date range (activity status)
     const [allocationRows] = await connection.query(
       `
       SELECT
@@ -405,13 +462,14 @@ export const getOwnerDriverManagement = async (req, res) => {
       INNER JOIN sales_items si ON si.sale_id = s.id
       WHERE s.agency_id = ?
         AND s.status = 'ASSIGNED'
+        AND si.allocation_sales_item_id IS NULL
         AND DATE(COALESCE(s.assigned_at, s.created_at)) BETWEEN ? AND ?
       GROUP BY s.driver_id, si.product_id
       `,
       [agencyId, startDate, endDate]
     );
 
-    // 2. Deliveries per driver per product
+    // 2. Deliveries per driver per product in selected date range
     const [deliveryRows] = await connection.query(
       `
       SELECT
@@ -430,8 +488,43 @@ export const getOwnerDriverManagement = async (req, res) => {
       [agencyId, startDate, endDate]
     );
 
-    // 3. Returns per driver per product (stock_transactions from driver)
-    const [returnRows] = await connection.query(
+    // 3. Cumulative allocations / deliveries / returns up to `endDate` so In-Hand Stock reflects carry-forward balance
+    const [cumAllocationRows] = await connection.query(
+      `
+      SELECT
+        s.driver_id,
+        si.product_id,
+        COALESCE(SUM(si.quantity), 0) AS allocated_qty
+      FROM sales s
+      INNER JOIN sales_items si ON si.sale_id = s.id
+      WHERE s.agency_id = ?
+        AND s.status = 'ASSIGNED'
+        AND si.allocation_sales_item_id IS NULL
+        AND DATE(COALESCE(s.assigned_at, s.created_at)) <= ?
+      GROUP BY s.driver_id, si.product_id
+      `,
+      [agencyId, endDate]
+    );
+
+    const [cumDeliveryRows] = await connection.query(
+      `
+      SELECT
+        s.driver_id,
+        si.product_id,
+        COALESCE(SUM(COALESCE(si.delivered_qty, si.quantity, 0)), 0) AS delivered_qty,
+        COALESCE(SUM(CASE WHEN dso.status = 'SENT' THEN COALESCE(si.delivered_qty, si.quantity, 0) ELSE 0 END), 0) AS system_updated_qty
+      FROM sales s
+      INNER JOIN sales_items si ON si.sale_id = s.id
+      LEFT JOIN driver_sale_otps dso ON dso.sale_id = s.id
+      WHERE s.agency_id = ?
+        AND s.status = 'DELIVERED'
+        AND DATE(COALESCE(s.delivered_at, s.created_at)) <= ?
+      GROUP BY s.driver_id, si.product_id
+      `,
+      [agencyId, endDate]
+    );
+
+    const [cumReturnRows] = await connection.query(
       `
       SELECT
         st.driver_id,
@@ -443,10 +536,10 @@ export const getOwnerDriverManagement = async (req, res) => {
         AND st.stock_from = 'driver'
         AND st.type = 'PURCHASE_RETURN'
         AND st.isApproved IN (0, 1)
-        AND DATE(st.created_at) BETWEEN ? AND ?
+        AND DATE(st.created_at) <= ?
       GROUP BY st.driver_id, st.product_id
       `,
-      [agencyId, startDate, endDate]
+      [agencyId, endDate]
     );
 
     // Build lookup maps
@@ -463,9 +556,22 @@ export const getOwnerDriverManagement = async (req, res) => {
       };
     }
 
-    const retMap = {};
-    for (const r of returnRows) {
-      retMap[`${r.driver_id}_${r.product_id}`] = Number(r.returned_qty || 0);
+    const cumAllocMap = {};
+    for (const r of cumAllocationRows) {
+      cumAllocMap[`${r.driver_id}_${r.product_id}`] = Number(r.allocated_qty || 0);
+    }
+
+    const cumDelivMap = {};
+    for (const r of cumDeliveryRows) {
+      cumDelivMap[`${r.driver_id}_${r.product_id}`] = {
+        delivered: Number(r.delivered_qty || 0),
+        systemUpdated: Number(r.system_updated_qty || 0),
+      };
+    }
+
+    const cumRetMap = {};
+    for (const r of cumReturnRows) {
+      cumRetMap[`${r.driver_id}_${r.product_id}`] = Number(r.returned_qty || 0);
     }
 
     // Helper to evaluate vehicle document status
@@ -595,14 +701,17 @@ export const getOwnerDriverManagement = async (req, res) => {
         const key = `${driverId}_${p.id}`;
         const alloc = allocMap[key] || 0;
         const deliv = delivMap[key] || { delivered: 0, systemUpdated: 0 };
-        const ret = retMap[key] || 0;
+
+        const cumAlloc = cumAllocMap[key] || 0;
+        const cumDeliv = cumDelivMap[key] || { delivered: 0, systemUpdated: 0 };
+        const cumRet = cumRetMap[key] || 0;
 
         totalDriverAlloc += alloc;
         totalDriverDelivered += deliv.delivered;
         totalDriverSystemUpdated += deliv.systemUpdated;
 
-        const inHand = Math.max(0, alloc - deliv.delivered - ret);
-        const systemInHand = Math.max(0, alloc - deliv.systemUpdated - ret);
+        const inHand = Math.max(0, cumAlloc - cumDeliv.delivered - cumRet);
+        const systemInHand = Math.max(0, cumAlloc - cumDeliv.systemUpdated - cumRet);
 
         totalDriverInHand += inHand;
         totalDriverSystemInHand += systemInHand;
@@ -1229,7 +1338,9 @@ export const getOwnerCreditSales = async (req, res) => {
         COALESCE(cu.name, 'Hotel Taj') AS customer_name,
         COALESCE(cu.consumer_number, 'CR-001') AS consumer_number,
         COALESCE(p.name, '19 kg Commercial') AS item_name,
+        COALESCE(p.type, 'DOMESTIC') AS product_type,
         COALESCE(si.quantity, 10) AS quantity,
+        COALESCE(si.empty_cylinder_qty, s.empty_cylinder_qty, 0) AS empty_cylinder_qty,
         COALESCE(si.price, p.price, 2687) AS rate,
         COALESCE(s.total_amount, 26870) AS total_amount,
         COALESCE(s.amount_received, 0) AS amount_received,
@@ -1261,11 +1372,16 @@ export const getOwnerCreditSales = async (req, res) => {
           ? r.pending_amount
           : (totalAmount - received)
       );
-
-      // Commercial 18% GST breakdown
-      const taxableValue = Math.round((totalAmount / 1.18) * 100) / 100;
-      const cgst = Math.round((taxableValue * 0.09) * 100) / 100;
-      const sgst = Math.round((taxableValue * 0.09) * 100) / 100;
+      const isCommercial = String(r.product_type || "").toUpperCase() === "COMMERCIAL";
+      const gstRate = isCommercial ? 18 : 5;
+      const taxableValue = Math.round((totalAmount / (1 + gstRate / 100)) * 100) / 100;
+      const halfRate = gstRate / 200;
+      const cgst = Math.round((taxableValue * halfRate) * 100) / 100;
+      const sgst = Math.round((taxableValue * halfRate) * 100) / 100;
+      const gstAmount = Math.round((cgst + sgst) * 100) / 100;
+      const deliveredStock = Number(r.quantity || 0);
+      const emptyStock = Number(r.empty_cylinder_qty || 0);
+      const inHandStock = deliveredStock - emptyStock;
 
       const status = (r.credit_status === "PAID" || pending <= 0) && received > 0
         ? "Paid"
@@ -1284,8 +1400,14 @@ export const getOwnerCreditSales = async (req, res) => {
         deliveryBoy: r.delivery_boy,
         customerName: r.customer_name,
         consumerNumber: r.consumer_number,
+        category: isCommercial ? "Commercial" : "Domestic",
         itemName: r.item_name,
-        quantity: Number(r.quantity || 0),
+        quantity: deliveredStock,
+        deliveredStock,
+        emptyStock,
+        inHandStock,
+        gstRate,
+        gstAmount,
         taxableValue,
         cgst,
         sgst,

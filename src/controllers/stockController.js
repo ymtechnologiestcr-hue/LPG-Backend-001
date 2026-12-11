@@ -1,5 +1,5 @@
 import db from "../config/db.js";
-import { ensureDailyStockSnapshot, syncTodaySnapshotWithLiveStock } from "../utils/stockLedger.js";
+import { ensureDailyStockSnapshot, getAgencyOperationalStartDate, syncTodaySnapshotWithLiveStock } from "../utils/stockLedger.js";
 import {
   ensureAgencyOwnedProductId,
   getAgencyProductFilterParams,
@@ -40,10 +40,18 @@ export const getStockDashboard = async (req, res) => {
       endDate = swap;
     }
 
-    // Ensure snapshot baseline exists for the selected date(s)
-    await ensureDailyStockSnapshot(connection, req.user.agency_id, startDate, stockAreaId);
-    if (startDate !== today && endDate >= today) {
-      await ensureDailyStockSnapshot(connection, req.user.agency_id, today, stockAreaId);
+    const agencyId = Number(req.user.agency_id || 1);
+    const operationalStartDate = await getAgencyOperationalStartDate(connection, agencyId);
+    const isPreOperationalRange = Boolean(operationalStartDate && endDate < operationalStartDate);
+    const spansPreOperational = Boolean(operationalStartDate && startDate < operationalStartDate);
+
+    // Ensure snapshot baseline exists only from the agency operational start date onward
+    if (!isPreOperationalRange) {
+      const effectiveSnapshotStart = spansPreOperational ? operationalStartDate : startDate;
+      await ensureDailyStockSnapshot(connection, agencyId, effectiveSnapshotStart, stockAreaId);
+      if (effectiveSnapshotStart !== today && endDate >= today) {
+        await ensureDailyStockSnapshot(connection, agencyId, today, stockAreaId);
+      }
     }
 
     const productSearchFilter = search
@@ -104,10 +112,10 @@ export const getStockDashboard = async (req, res) => {
       : "AND s.agency_id = ?";
     const salesAreaParams = stockAreaId ? [req.user.agency_id, req.user.agency_id, stockAreaId] : [req.user.agency_id];
 
-    const agencyId = Number(req.user.agency_id || 1);
     const agencyProductFilter = getAgencyProductSqlFilter("p");
     const agencyProductParams = getAgencyProductFilterParams(agencyId);
 
+    const effectiveSnapshotStart = spansPreOperational ? operationalStartDate : startDate;
     const isLiveRange = !endDate || endDate >= today;
     const summaryQuery = isLiveRange
       ? `
@@ -211,6 +219,7 @@ export const getStockDashboard = async (req, res) => {
         COALESCE(stk.system_empty_opening, 0) AS system_empty_opening,
         COALESCE(stk.saved_empty_closing, 0) AS saved_empty_closing,
         COALESCE(stk.saved_system_empty_closing, 0) AS saved_system_empty_closing,
+        COALESCE(stk.saved_defective_qty, 0) AS saved_defective_qty,
         COALESCE(stk.is_finalized, 0) AS is_finalized,
 
         COALESCE(sa.sales, 0) AS sales,
@@ -243,6 +252,7 @@ export const getStockDashboard = async (req, res) => {
           COALESCE(SUM(dss.system_empty_opening), 0) AS system_empty_opening,
           COALESCE(SUM(dss.empty_closing), 0) AS saved_empty_closing,
           COALESCE(SUM(dss.system_empty_closing), 0) AS saved_system_empty_closing,
+          COALESCE(SUM(dss.defective_qty), 0) AS saved_defective_qty,
           MIN(dss.is_finalized) AS is_finalized
         FROM daily_stock_snapshots dss
         WHERE dss.snapshot_date = ?
@@ -358,7 +368,7 @@ export const getStockDashboard = async (req, res) => {
       OFFSET ?
       `,
       [
-        startDate,
+        effectiveSnapshotStart,
         ...snapshotAreaParams,
         ...stockSubAreaParams,
         ...txDateParams,
@@ -504,8 +514,8 @@ export const getStockDashboard = async (req, res) => {
       note: row.note || null,
     }));
 
-    // If viewing the current day, sync live purchases, sales, and canonical live closing stock into daily_stock_snapshots
-    if (startDate === today && startDate === endDate) {
+    // If viewing the current day (and agency has already begun operations), sync live ledger
+    if (!isPreOperationalRange && startDate === today && startDate === endDate) {
       for (const row of detailsRows) {
         const pPurchase = Number(row.purchase || 0);
         const pSales = Number(row.sales || 0);
@@ -617,8 +627,60 @@ export const getStockDashboard = async (req, res) => {
       }
     }
 
+    if (isPreOperationalRange) {
+      return res.status(200).json({
+        success: true,
+        operationalStartDate,
+        summary: {
+          domestic: 0,
+          commercial: 0,
+          fiveKg: 0,
+          emptyDomestic: 0,
+          emptyCommercial: 0,
+          defective: 0,
+        },
+        data: detailsRows.map((row) => ({
+          product_id: row.product_id,
+          product_name: row.product_name || "",
+          product_type: row.product_type || "DOMESTIC",
+          product_price: row.product_price == null ? null : Number(row.product_price),
+          category_id: row.category_id || null,
+          category_name: row.category_name || "",
+          category: row.category,
+          opening: 0,
+          system_opening: 0,
+          sales: 0,
+          systemSales: 0,
+          salesReturn: 0,
+          purchase: 0,
+          purchaseReturn: 0,
+          defective: 0,
+          emptyCylinders: 0,
+          emptyPhysical: 0,
+          emptyStock: 0,
+          systemEmptyStock: 0,
+          emptyClosing: 0,
+          systemStock: 0,
+          closingStock: 0,
+          physicalClosing: 0,
+          systemClosing: 0,
+          difference: 0,
+          diff: 0,
+        })),
+        movements: [],
+        recentEntries: [],
+        pagination: {
+          total,
+          page,
+          limit,
+          totalPages,
+        },
+      });
+    }
+
     return res.status(200).json({
       success: true,
+      operationalStartDate,
       summary: {
         domestic: Number(summaryRows[0]?.domestic || 0),
         commercial: Number(summaryRows[0]?.commercial || 0),
@@ -628,14 +690,16 @@ export const getStockDashboard = async (req, res) => {
         defective: Number(summaryRows[0]?.defective || 0),
       },
       data: detailsRows.map((row) => {
-        const opening = Number(row.opening || 0);
+        const opening = spansPreOperational ? 0 : Number(row.opening || 0);
         const sales = Number(row.sales || 0);
         const systemSales = Number(row.systemSales || 0);
         const purchase = Number(row.purchase || 0);
         const purchaseReturn = Number(row.purchaseReturn || 0);
 
         // System Opening
-        const systemOpening = Number(row.system_opening != null ? row.system_opening : row.liveSystemQty || 0);
+        const systemOpening = spansPreOperational
+          ? 0
+          : Number(row.system_opening != null ? row.system_opening : row.liveSystemQty || 0);
 
         // Current/Live views always match canonical `stock` table (Godown Manager source of truth)
         let physicalClosing = Math.max(Number(row.liveGodownQty || 0), 0);
@@ -646,18 +710,19 @@ export const getStockDashboard = async (req, res) => {
 
         // Purely historical past range (< today) uses historical ledger values
         if (!isLiveRange) {
+          const histDefective = Math.max(Number(row.saved_defective_qty || row.defective || 0), 0);
           if (Number(row.is_finalized) === 1 && startDate === endDate) {
             physicalClosing = Number(row.saved_closing_stock || 0);
             systemClosing = Number(row.saved_system_closing || 0);
             emptyPhysical = Number(row.saved_empty_closing || 0);
             emptyStock = Number(row.saved_system_empty_closing || 0);
-            defective = Number(row.defective || 0);
+            defective = histDefective;
           } else {
             physicalClosing = Number(row.saved_closing_stock ?? (opening + purchase - sales));
             systemClosing = Number(row.saved_system_closing ?? (systemOpening + purchase - systemSales));
             emptyPhysical = Number(row.saved_empty_closing ?? row.liveEmptyQty ?? 0);
             emptyStock = Number(row.saved_system_empty_closing ?? row.liveSystemEmptyQty ?? 0);
-            defective = Number(row.defective || 0);
+            defective = histDefective;
           }
         }
 
