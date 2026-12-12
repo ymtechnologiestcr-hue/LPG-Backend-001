@@ -868,7 +868,7 @@ export const getStockInLoads = async (req, res) => {
     const [txRows] = await db.execute(`
       SELECT
         COALESCE(st.reference_id, st.driver_id) AS load_id,
-        COALESCE(pl.load_number, COALESCE(st.reference_id, st.driver_id)) AS load_number,
+        COALESCE(pl.load_number, MAX(COALESCE(st.reference_id, st.driver_id))) AS load_number,
         DATE_FORMAT(st.created_at, '%Y-%m-%d') AS load_date,
         MAX(st.created_at) AS created_at,
         SUM(st.quantity) AS total_quantity,
