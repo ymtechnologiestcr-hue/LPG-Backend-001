@@ -87,6 +87,23 @@ app.get("/api/health", (req, res) => {
   res.status(200).json({ status: "ok", service: "lpg-backend" });
 });
 
+// Temporary service kill-switch (easy to revert: set SERVICE_DISABLED=false in env,
+// change `true` below to `false`, or remove this block).
+// Keeps `/` and `/api/health` returning 200 so builds/deploys succeed while API services stop working.
+const SERVICE_DISABLED =
+  process.env.SERVICE_DISABLED === undefined
+    ? true
+    : process.env.SERVICE_DISABLED === "true";
+
+if (SERVICE_DISABLED) {
+  app.use("/api", (req, res) => {
+    return res.status(503).json({
+      success: false,
+      message: "Service is temporarily disabled.",
+    });
+  });
+}
+
 // Auth routes (unprotected)
 app.use("/api/auth", routes);
 app.use("/api/agencies", agencyRoutes);
