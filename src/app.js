@@ -93,13 +93,13 @@ app.get("/api/health", (req, res) => {
 const SERVICE_DISABLED =
   process.env.SERVICE_DISABLED === undefined
     ? true
-    : process.env.SERVICE_DISABLED === "true";
+    : process.env.SERVICE_DISABLED === "false";
 
 if (SERVICE_DISABLED) {
   app.use("/api", (req, res) => {
     return res.status(503).json({
       success: false,
-      message: "Service is temporarily disabled.",
+      message: "Service is down.",
     });
   });
 }
