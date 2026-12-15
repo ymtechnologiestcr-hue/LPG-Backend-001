@@ -93,7 +93,7 @@ app.get("/api/health", (req, res) => {
 const SERVICE_DISABLED =
   process.env.SERVICE_DISABLED === undefined
     ? true
-    : process.env.SERVICE_DISABLED === "false";
+    : process.env.SERVICE_DISABLED === "true";
 
 if (SERVICE_DISABLED) {
   app.use("/api", (req, res) => {
