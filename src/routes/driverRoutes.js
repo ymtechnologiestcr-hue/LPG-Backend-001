@@ -3,7 +3,7 @@ import { getDriverDashboard, correctDriverSalePaymentMode } from "../controllers
 import { createDriver, getDriverDeliveriesApp, markSaleAsDelivered, createDriverSale, getDriverCollectionSummary, 
     settleDriverCollectionsByMethod, getDriverInHandSummary, returnInHandToGodown, getDriverCollectionHistory,
 getDriverEmptyCylindersToday, getDriverEmptyCylindersHistory, approveTodayEmptyCylinderReturns, getDriverProfileHistory,
-searchProductsForDriverApp, findCustomerForDriverApp, getAllocatedCylinders, getDriverDeliveryDetails, createInHandRequest,
+searchProductsForDriverApp, findCustomerForDriverApp, lookupBookingForDriverApp, getAllocatedCylinders, getDriverDeliveryDetails, createInHandRequest,
     createEmptyCylinderReturnRequest, getAllocatedBatchDetail, getAvailableBatchesForDriver, findBookingCustomer,
 createBookingCustomer, createDriverBooking, getDriverBookings, cancelDriverBooking, getDriverReturnableEmptyProducts, createDriverReturn} from "../controllers/driverController.js";
 
@@ -29,6 +29,7 @@ router.get("/:driverId/profile-history", getDriverProfileHistory);
 router.put("/:driverId/sales/:saleId/payment-mode", correctDriverSalePaymentMode);
 router.get("/products/search", searchProductsForDriverApp);
 router.get("/customers/find", findCustomerForDriverApp);
+router.get("/bookings/lookup", lookupBookingForDriverApp);
 router.get('/:driverId/allocated-cylinders', getAllocatedCylinders);
 router.get("/deliveries/:saleId/details", getDriverDeliveryDetails);
 router.post("/in-hand/request", createInHandRequest);

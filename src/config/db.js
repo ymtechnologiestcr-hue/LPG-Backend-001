@@ -5,9 +5,9 @@ import mysql from "mysql2/promise";
 // back to local development defaults so `npm run dev` keeps working as before.
 const connectionUrl = process.env.DATABASE_URL || process.env.MYSQL_URL;
 
-// IST timezone ensures MySQL NOW() / DATE() align with the app's date logic.
-// Without this, a sale created at 00:17 IST (18:47 UTC) gets stored as the
-// previous UTC date, making it invisible in date-filtered queries for today.
+// mysql2's `timezone` option controls JS Date conversion only. Set MySQL's
+// session timezone as well so NOW(), CURRENT_DATE(), and DATE(TIMESTAMP) use
+// the same local calendar date that the app sends in date-range filters.
 const MYSQL_TIMEZONE = process.env.DB_TIMEZONE || "+05:30";
 
 const db = connectionUrl
@@ -22,5 +22,15 @@ const db = connectionUrl
       connectionLimit: 20,
       queueLimit: 0,
     });
+
+// Each pooled connection has its own MySQL session timezone. Queue the SET
+// immediately on connection creation, before the pool hands it to a query.
+db.on("connection", (connection) => {
+  connection.query("SET SESSION time_zone = ?", [MYSQL_TIMEZONE], (error) => {
+    if (error) {
+      console.error("Failed to set MySQL session timezone:", error.message);
+    }
+  });
+});
 
 export default db;

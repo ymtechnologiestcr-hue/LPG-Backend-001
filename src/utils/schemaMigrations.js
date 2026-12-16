@@ -70,6 +70,11 @@ export const ensureSchemaUpdated = async (executor = db) => {
           "ALTER TABLE sales ADD COLUMN transportation_charge DECIMAL(10,2) NOT NULL DEFAULT 0.00"
         );
       }
+      if (!sColNames.has("transportation_charge_tax")) {
+        await executor.query(
+          "ALTER TABLE sales ADD COLUMN transportation_charge_tax DECIMAL(10,2) NOT NULL DEFAULT 0.00"
+        );
+      }
 
       // Initialize pending_amount for any existing credit sales where pending_amount is 0 and status is PENDING
       await executor.query(`
@@ -291,6 +296,7 @@ export const ensureSchemaUpdated = async (executor = db) => {
       `);
 
       // Enforce at most one OWNER account per agency_id via an INVISIBLE generated column + UNIQUE index
+      // Also track customer lifecycle classification (NEW vs EXISTING) on users
       const [userCols] = await executor.query(
         `SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'users'`
       );
@@ -301,10 +307,34 @@ export const ensureSchemaUpdated = async (executor = db) => {
         );
       }
 
+      if (!userColNames.has("customer_type")) {
+        await executor.query(
+          "ALTER TABLE users ADD COLUMN customer_type ENUM('NEW','EXISTING') NOT NULL DEFAULT 'NEW' AFTER role"
+        );
+        // One-time backfill: bulk-uploaded customers (consumer_id present or consumer_number without phone)
+        // and customers with prior DELIVERED sales are EXISTING; brand-new ecosystem customers stay NEW.
+        await executor.query(`
+          UPDATE users u
+          LEFT JOIN (
+            SELECT DISTINCT customer_id
+            FROM sales
+            WHERE customer_id IS NOT NULL AND status = 'DELIVERED'
+          ) ds ON ds.customer_id = u.id
+          SET u.customer_type = 'EXISTING'
+          WHERE u.role = 'CUSTOMER'
+            AND (
+              u.consumer_id IS NOT NULL
+              OR (u.phone IS NULL AND u.consumer_number IS NOT NULL)
+              OR ds.customer_id IS NOT NULL
+            )
+        `);
+      }
+
       const [userIndexes] = await executor.query(
-        `SELECT INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'users' AND INDEX_NAME = 'uq_users_single_owner_per_agency'`
+        `SELECT INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'users'`
       );
-      if (!userIndexes.length) {
+      const userIndexNames = new Set(userIndexes.map((i) => i.INDEX_NAME));
+      if (!userIndexNames.has("uq_users_single_owner_per_agency")) {
         const [duplicateOwners] = await executor.query(
           `SELECT agency_id, COUNT(*) AS cnt FROM users WHERE role = 'OWNER' GROUP BY agency_id HAVING COUNT(*) > 1`
         );
@@ -318,6 +348,156 @@ export const ensureSchemaUpdated = async (executor = db) => {
             "ALTER TABLE users ADD UNIQUE INDEX uq_users_single_owner_per_agency (owner_agency_id)"
           );
         }
+      }
+      if (!userIndexNames.has("idx_users_role_customer_type")) {
+        await executor.query(
+          "ALTER TABLE users ADD INDEX idx_users_role_customer_type (role, customer_type)"
+        );
+      }
+
+      // Per-agency sequential numbering for agencies (#1, #2...), purchase trips (#1, #2...),
+      // purchase loads (Load-1, Load-2...), and empty cylinder loads
+      const [agencyCols] = await executor.query(
+        `SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'agencies'`
+      );
+      const agencyColNames = new Set(agencyCols.map((c) => c.COLUMN_NAME));
+      if (!agencyColNames.has("agency_number")) {
+        await executor.query(
+          "ALTER TABLE agencies ADD COLUMN agency_number INT NULL AFTER id"
+        );
+        await executor.query(`
+          UPDATE agencies a
+          INNER JOIN (
+            SELECT id, ROW_NUMBER() OVER (ORDER BY id ASC) AS seq_num
+            FROM agencies
+          ) ranked ON ranked.id = a.id
+          SET a.agency_number = ranked.seq_num
+        `);
+      }
+
+      const [tripCols] = await executor.query(
+        `SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'purchase_trips'`
+      );
+      const tripColNames = new Set(tripCols.map((c) => c.COLUMN_NAME));
+      if (!tripColNames.has("trip_number")) {
+        await executor.query(
+          "ALTER TABLE purchase_trips ADD COLUMN trip_number INT NULL AFTER agency_id"
+        );
+        await executor.query(`
+          UPDATE purchase_trips pt
+          INNER JOIN (
+            SELECT id, ROW_NUMBER() OVER (PARTITION BY agency_id ORDER BY id ASC) AS seq_num
+            FROM purchase_trips
+          ) ranked ON ranked.id = pt.id
+          SET pt.trip_number = ranked.seq_num
+        `);
+      }
+
+      const [loadCols] = await executor.query(
+        `SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'purchase_loads'`
+      );
+      const loadColNames = new Set(loadCols.map((c) => c.COLUMN_NAME));
+      if (!loadColNames.has("load_number")) {
+        await executor.query(
+          "ALTER TABLE purchase_loads ADD COLUMN load_number INT NULL AFTER agency_id"
+        );
+        await executor.query(`
+          UPDATE purchase_loads pl
+          INNER JOIN (
+            SELECT id, ROW_NUMBER() OVER (PARTITION BY agency_id ORDER BY id ASC) AS seq_num
+            FROM purchase_loads
+          ) ranked ON ranked.id = pl.id
+          SET pl.load_number = ranked.seq_num
+        `);
+      }
+
+      const [emptyLoadCols] = await executor.query(
+        `SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'empty_cylinder_loads'`
+      );
+      const emptyLoadColNames = new Set(emptyLoadCols.map((c) => c.COLUMN_NAME));
+      if (!emptyLoadColNames.has("load_number")) {
+        await executor.query(
+          "ALTER TABLE empty_cylinder_loads ADD COLUMN load_number INT NULL AFTER agency_id"
+        );
+        await executor.query(`
+          UPDATE empty_cylinder_loads ecl
+          INNER JOIN (
+            SELECT id, ROW_NUMBER() OVER (PARTITION BY agency_id ORDER BY id ASC) AS seq_num
+            FROM empty_cylinder_loads
+          ) ranked ON ranked.id = ecl.id
+          SET ecl.load_number = ranked.seq_num
+        `);
+      }
+
+      // IOC Pending Booking Excel uploads & booking-to-consumer mappings (DA-16)
+      await executor.query(`
+        CREATE TABLE IF NOT EXISTS ioc_booking_uploads (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          agency_id INT NOT NULL,
+          file_name VARCHAR(255) NULL,
+          uploaded_by INT NULL,
+          uploaded_by_name VARCHAR(255) NULL,
+          total_records INT NOT NULL DEFAULT 0,
+          new_bookings INT NOT NULL DEFAULT 0,
+          updated_bookings INT NOT NULL DEFAULT 0,
+          skipped_records INT NOT NULL DEFAULT 0,
+          already_delivered_preserved INT NOT NULL DEFAULT 0,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          INDEX idx_ioc_uploads_agency_date (agency_id, created_at)
+        )
+      `);
+
+      await executor.query(`
+        CREATE TABLE IF NOT EXISTS ioc_pending_bookings (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          agency_id INT NOT NULL,
+          booking_number VARCHAR(100) NOT NULL,
+          consumer_number VARCHAR(100) NOT NULL,
+          consumer_id VARCHAR(100) NULL,
+          customer_name VARCHAR(255) NULL,
+          customer_mobile VARCHAR(50) NULL,
+          equipment VARCHAR(255) NULL,
+          quantity DECIMAL(10, 2) NOT NULL DEFAULT 1.00,
+          book_date VARCHAR(50) NULL,
+          book_time VARCHAR(50) NULL,
+          cashmemo_number VARCHAR(100) NULL,
+          cashmemo_date VARCHAR(50) NULL,
+          cashmemo_time VARCHAR(50) NULL,
+          local_cashmemo VARCHAR(100) NULL,
+          total_amount DECIMAL(10, 2) NULL,
+          category VARCHAR(150) NULL,
+          delivery_boy_name VARCHAR(255) NULL,
+          status ENUM('PENDING', 'DELIVERED') NOT NULL DEFAULT 'PENDING',
+          last_upload_id INT NULL,
+          delivered_at TIMESTAMP NULL,
+          delivered_sale_id INT NULL,
+          delivered_by_driver_id INT NULL,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+          UNIQUE KEY uq_ioc_booking_agency_num (agency_id, booking_number),
+          INDEX idx_ioc_booking_agency_status (agency_id, status),
+          INDEX idx_ioc_booking_consumer (agency_id, consumer_number)
+        )
+      `);
+
+      const [iocSalesCols] = await executor.query(
+        `SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'sales'`
+      );
+      const iocSalesColNames = new Set(iocSalesCols.map((c) => c.COLUMN_NAME));
+      if (!iocSalesColNames.has("booking_number")) {
+        await executor.query(
+          "ALTER TABLE sales ADD COLUMN booking_number VARCHAR(100) NULL AFTER client_tx_id"
+        );
+      }
+
+      const [iocSalesIndexes] = await executor.query(
+        `SELECT INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'sales'`
+      );
+      const iocSalesIndexNames = new Set(iocSalesIndexes.map((idx) => idx.INDEX_NAME));
+      if (!iocSalesIndexNames.has("idx_sales_agency_booking")) {
+        await executor.query(
+          "ALTER TABLE sales ADD INDEX idx_sales_agency_booking (agency_id, booking_number)"
+        );
       }
 
       migrated = true;

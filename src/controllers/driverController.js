@@ -13,6 +13,11 @@ import {
   normalizeCustomerType,
   promoteCustomerToExisting,
 } from "../utils/customerType.js";
+import {
+  findIocBookingForDriver,
+  getIocBookingSummaryStats,
+  hydrateDriverCustomerFromBooking,
+} from "./iocBookingController.js";
 
 const getBatchNo = (saleId) => `B-${saleId}`;
 const toNumber = (value) => Number(value || 0);
@@ -567,18 +572,19 @@ export const createDriver = async (req, res) => {
   }
 };
 
-export const findCustomerForDriverApp = async (req, res) => {
+export const resolveDriverCustomerOrBooking = async (req, res, options = {}) => {
   try {
-    const { query } = req.query;
+    const rawQuery = req.query.code || req.query.bookingNumber || req.query.query;
+    const source = String(req.query.source || options.source || "AUTO").toUpperCase();
 
-    if (!query || !String(query).trim()) {
+    if (!rawQuery || !String(rawQuery).trim()) {
       return res.status(400).json({
         success: false,
-        message: "query is required",
+        message: "query or booking code is required",
       });
     }
 
-    const searchValue = String(query).trim();
+    const searchValue = String(rawQuery).trim();
     const agencyId = await resolveDriverAgencyId(req.user);
 
     if (!agencyId) {
@@ -588,65 +594,144 @@ export const findCustomerForDriverApp = async (req, res) => {
       });
     }
 
-    const [rows] = await db.execute(
-      `
-      SELECT
-        u.id,
-        u.name,
-        u.phone,
-        u.email,
-        u.consumer_number,
-        u.customer_type,
-        a.address
-      FROM users u
-      LEFT JOIN addresses a
-        ON a.user_id = u.id
-      WHERE u.role = 'CUSTOMER'
-        AND u.agency_id = ?
-        AND (
-          u.phone = ?
-          OR u.consumer_number = ?
-          OR u.consumer_number REGEXP CONCAT('^[^0-9]*', ?, '$')
-        )
-      ORDER BY a.is_default DESC, a.id DESC
-      LIMIT 1
-      `,
-      [agencyId, searchValue, searchValue, searchValue],
+    // 1. Check uploaded IOC Pending Bookings by Booking Number / QR payload first
+    const { candidates, bookingRow } = await findIocBookingForDriver(
+      db,
+      agencyId,
+      searchValue,
     );
 
-    if (!rows.length) {
-      return res.status(404).json({
-        success: false,
-        message: "Customer not found",
+    if (bookingRow) {
+      const hydrated = await hydrateDriverCustomerFromBooking(
+        db,
+        agencyId,
+        bookingRow,
+      );
+
+      if (String(bookingRow.status).toUpperCase() === "DELIVERED") {
+        return res.status(409).json({
+          success: false,
+          code: "BOOKING_ALREADY_DELIVERED",
+          message: "This Booking Is Already Delivered",
+          data: hydrated,
+        });
+      }
+
+      const summary = await getIocBookingSummaryStats(db, agencyId);
+
+      return res.status(200).json({
+        success: true,
+        message: "Customer details retrieved successfully",
+        data: {
+          ...hydrated,
+          pendingBookingsCount: summary.pendingBookings,
+          totalBookingsCount: summary.totalBookings,
+        },
       });
     }
 
-    const customerType = normalizeCustomerType(rows[0].customer_type);
+    // 2. Fallback to existing agency customer directory by phone / consumer number
+    const lookupTerms = Array.from(new Set([searchValue, ...candidates].filter(Boolean)));
+    for (const term of lookupTerms) {
+      const [rows] = await db.execute(
+        `
+        SELECT
+          u.id,
+          u.name,
+          u.phone,
+          u.email,
+          u.consumer_number,
+          u.customer_type,
+          a.address
+        FROM users u
+        LEFT JOIN addresses a
+          ON a.user_id = u.id
+        WHERE u.role = 'CUSTOMER'
+          AND u.agency_id = ?
+          AND (
+            u.phone = ?
+            OR u.consumer_number = ?
+            OR u.consumer_id = ?
+            OR u.consumer_number REGEXP CONCAT('^[^0-9]*', ?, '$')
+          )
+        ORDER BY a.is_default DESC, a.id DESC
+        LIMIT 1
+        `,
+        [agencyId, term, term, term, term],
+      );
 
-    return res.status(200).json({
-      success: true,
-      message: "Customer found successfully",
+      if (rows.length) {
+        const customerType = normalizeCustomerType(rows[0].customer_type);
+        const summary = await getIocBookingSummaryStats(db, agencyId);
+
+        return res.status(200).json({
+          success: true,
+          message: "Customer found successfully",
+          data: {
+            id: Number(rows[0].id),
+            name: rows[0].name,
+            phone: rows[0].phone,
+            email: rows[0].email,
+            consumerNumber: rows[0].consumer_number || null,
+            address: rows[0].address || "",
+            customerType,
+            customer_type: customerType,
+            canReturnCylinder: canCustomerReturnCylinder(customerType),
+            pendingBookingsCount: summary.pendingBookings,
+            totalBookingsCount: summary.totalBookings,
+          },
+        });
+      }
+    }
+
+    // 3. Distinguish missing Excel upload vs booking/customer not found
+    const summary = await getIocBookingSummaryStats(db, agencyId);
+    if (summary.totalUploads === 0 || summary.totalBookings === 0) {
+      return res.status(404).json({
+        success: false,
+        code: "NO_BOOKING_EXCEL_UPLOADED",
+        message:
+          "No IOC Pending Booking Excel has been uploaded yet. Please upload an updated booking file from Customer Dashboard.",
+        data: { uploadedToday: false, totalUploads: 0 },
+      });
+    }
+
+    if (!summary.uploadedToday && (source === "QR" || source === "BOOKING")) {
+      return res.status(404).json({
+        success: false,
+        code: "EXCEL_NOT_UPLOADED_TODAY",
+        message:
+          "Booking Not Found. Today's IOC Pending Booking Excel has not been uploaded — please upload an updated booking file.",
+        data: { uploadedToday: false, totalUploads: summary.totalUploads },
+      });
+    }
+
+    return res.status(404).json({
+      success: false,
+      code: "BOOKING_NOT_FOUND",
+      message: summary.uploadedToday
+        ? "Booking Not Found"
+        : "Booking Not Found. No IOC Pending Booking Excel uploaded today — please upload an updated booking file.",
       data: {
-        id: Number(rows[0].id),
-        name: rows[0].name,
-        phone: rows[0].phone,
-        email: rows[0].email,
-        consumerNumber: rows[0].consumer_number || null,
-        address: rows[0].address || "",
-        customerType,
-        customer_type: customerType,
-        canReturnCylinder: canCustomerReturnCylinder(customerType),
+        uploadedToday: summary.uploadedToday,
+        totalUploads: summary.totalUploads,
       },
     });
   } catch (error) {
-    console.error("findCustomerForDriverApp error:", error);
+    console.error("resolveDriverCustomerOrBooking error:", error);
     return res.status(500).json({
       success: false,
-      message: "Failed to find customer",
+      message: "Failed to find booking or customer",
       error: error.message,
     });
   }
 };
+
+export const findCustomerForDriverApp = (req, res) =>
+  resolveDriverCustomerOrBooking(req, res, { source: "AUTO" });
+
+export const lookupBookingForDriverApp = (req, res) =>
+  resolveDriverCustomerOrBooking(req, res, { source: "BOOKING" });
 
 export const getDriverDeliveriesApp = async (req, res) => {
   try {
@@ -752,6 +837,7 @@ export const getDriverDeliveriesApp = async (req, res) => {
       SELECT
         s.id AS sale_id,
         s.customer_id,
+        s.booking_number,
         u.name AS customer_name,
         u.consumer_number,
         u.customer_type,
@@ -794,6 +880,7 @@ export const getDriverDeliveriesApp = async (req, res) => {
       GROUP BY
         s.id,
         s.customer_id,
+        s.booking_number,
         u.name,
         u.consumer_number,
         u.customer_type,
@@ -933,6 +1020,8 @@ export const getDriverDeliveriesApp = async (req, res) => {
     );
 
     const systemStock = Number(systemStockRows[0]?.system_stock || 0);
+    const driverAgencyId = Number(req.user?.agency_id || (await resolveDriverAgencyId(req.user)) || 1);
+    const bookingSummary = await getIocBookingSummaryStats(db, driverAgencyId);
 
     const stats = {
       allocated,
@@ -946,6 +1035,9 @@ export const getDriverDeliveriesApp = async (req, res) => {
       inHandOriginal,
       systemStock,
       newDelivery: 0,
+      pendingIocBookings: bookingSummary.pendingBookings,
+      totalIocBookings: bookingSummary.totalBookings,
+      deliveredIocBookings: bookingSummary.deliveredBookings,
     };
 
     const deliveries = deliveryRows.map((item) => {
@@ -953,6 +1045,7 @@ export const getDriverDeliveriesApp = async (req, res) => {
       return {
         saleId: Number(item.sale_id),
         customerId: item.customer_id ? Number(item.customer_id) : null,
+        bookingNumber: item.booking_number || null,
         customerName: item.customer_name || "Unknown Customer",
         consumerNumber: item.consumer_number || null,
         customerType,
@@ -1164,7 +1257,7 @@ export const markSaleAsDelivered = async (req, res) => {
 
     const [saleRows] = await connection.execute(
       `
-      SELECT id, customer_id, status, total_amount, driver_id, agency_id,
+      SELECT id, customer_id, booking_number, status, total_amount, driver_id, agency_id,
              amount_received, pending_amount, credit_status
       FROM sales
       WHERE id = ?
@@ -1353,6 +1446,24 @@ export const markSaleAsDelivered = async (req, res) => {
       nextCustomerType = CUSTOMER_TYPE.EXISTING;
     }
 
+    const linkedBookingNumber =
+      String(sale.booking_number || req.body?.booking_number || req.body?.bookingNumber || "").trim() || null;
+    if (linkedBookingNumber) {
+      await connection.execute(
+        `
+        UPDATE ioc_pending_bookings
+        SET status = 'DELIVERED',
+            delivered_at = COALESCE(delivered_at, NOW()),
+            delivered_sale_id = COALESCE(delivered_sale_id, ?),
+            delivered_by_driver_id = COALESCE(delivered_by_driver_id, ?)
+        WHERE agency_id = ?
+          AND booking_number = ?
+          AND status = 'PENDING'
+        `,
+        [numericSaleId, sale.driver_id || null, sale.agency_id, linkedBookingNumber],
+      );
+    }
+
     await connection.commit();
 
     return res.status(200).json({
@@ -1424,7 +1535,20 @@ export const createDriverSale = async (req, res) => {
       otp = null,
       client_tx_id = null,
       idempotency_key = null,
+      booking_number = null,
+      bookingNumber = null,
+      consumer_number = null,
+      consumerNumber = null,
+      consumer_id = null,
+      consumerId = null,
     } = req.body;
+
+    const requestedBookingNumber =
+      String(booking_number || bookingNumber || "").trim() || null;
+    const requestedConsumerNumber =
+      String(consumer_number || consumerNumber || "").trim() || null;
+    const requestedConsumerId =
+      String(consumer_id || consumerId || "").trim() || null;
 
     const numericDriverId = await resolveDriverId(driver_id, connection);
     const numericProductId = Number(product_id);
@@ -1457,7 +1581,7 @@ export const createDriverSale = async (req, res) => {
       });
     }
 
-    if (!customer_name || !address) {
+    if (!customer_name || (!address && !requestedBookingNumber)) {
       return res.status(400).json({
         success: false,
         message: "customer_name and address are required",
@@ -1542,6 +1666,45 @@ export const createDriverSale = async (req, res) => {
     }
 
     await connection.beginTransaction();
+
+    let lockedBooking = null;
+    if (requestedBookingNumber) {
+      const [bookingRows] = await connection.execute(
+        `
+        SELECT *
+        FROM ioc_pending_bookings
+        WHERE agency_id = ?
+          AND booking_number = ?
+        LIMIT 1
+        FOR UPDATE
+        `,
+        [agencyId, requestedBookingNumber],
+      );
+
+      if (!bookingRows.length) {
+        await connection.rollback();
+        return res.status(404).json({
+          success: false,
+          code: "BOOKING_NOT_FOUND",
+          message: "Booking Not Found",
+        });
+      }
+
+      lockedBooking = bookingRows[0];
+      if (String(lockedBooking.status).toUpperCase() === "DELIVERED") {
+        await connection.rollback();
+        return res.status(409).json({
+          success: false,
+          code: "BOOKING_ALREADY_DELIVERED",
+          message: "This Booking Is Already Delivered",
+        });
+      }
+    }
+
+    const effectiveConsumerNumber =
+      requestedConsumerNumber || lockedBooking?.consumer_number || null;
+    const effectiveConsumerId =
+      requestedConsumerId || lockedBooking?.consumer_id || null;
 
     const [productRows] = await connection.execute(
       `
@@ -1694,6 +1857,30 @@ export const createDriverSale = async (req, res) => {
 
     let existingCustomers = [];
 
+    if (!customerId && effectiveConsumerNumber) {
+      [existingCustomers] = await connection.execute(
+        `
+        SELECT id, customer_type
+        FROM users
+        WHERE consumer_number = ? AND agency_id = ? AND role = 'CUSTOMER'
+        LIMIT 1
+        `,
+        [effectiveConsumerNumber, agencyId],
+      );
+    }
+
+    if (!customerId && !existingCustomers.length && effectiveConsumerId) {
+      [existingCustomers] = await connection.execute(
+        `
+        SELECT id, customer_type
+        FROM users
+        WHERE consumer_id = ? AND agency_id = ? AND role = 'CUSTOMER'
+        LIMIT 1
+        `,
+        [effectiveConsumerId, agencyId],
+      );
+    }
+
     if (!customerId && phone && String(phone).trim() !== "") {
       [existingCustomers] = await connection.execute(
         `
@@ -1728,10 +1915,13 @@ export const createDriverSale = async (req, res) => {
         await connection.execute(
           `
           UPDATE users
-          SET name = COALESCE(?, name), role = 'CUSTOMER'
+          SET name = COALESCE(?, name),
+              role = 'CUSTOMER',
+              consumer_number = COALESCE(consumer_number, ?),
+              consumer_id = COALESCE(consumer_id, ?)
           WHERE id = ?
           `,
-          [customer_name, customerId],
+          [customer_name, effectiveConsumerNumber, effectiveConsumerId, customerId],
         );
       } else {
         resolvedCustomerType = CUSTOMER_TYPE.NEW;
@@ -1742,14 +1932,23 @@ export const createDriverSale = async (req, res) => {
             agency_id,
             name,
             phone,
+            consumer_number,
+            consumer_id,
             role,
             customer_type,
             created_at,
             updated_at
           )
-          VALUES (?, ?, ?, 'CUSTOMER', ?, NOW(), NOW())
+          VALUES (?, ?, ?, ?, ?, 'CUSTOMER', ?, NOW(), NOW())
           `,
-          [agencyId, customer_name, phone || null, CUSTOMER_TYPE.NEW],
+          [
+            agencyId,
+            customer_name,
+            phone || null,
+            effectiveConsumerNumber,
+            effectiveConsumerId,
+            CUSTOMER_TYPE.NEW,
+          ],
         );
 
         customerId = customerResult.insertId;
@@ -1830,6 +2029,7 @@ export const createDriverSale = async (req, res) => {
         customer_id,
         driver_id,
         client_tx_id,
+        booking_number,
         address_id,
         total_amount,
         transportation_charge,
@@ -1843,13 +2043,14 @@ export const createDriverSale = async (req, res) => {
         pending_amount,
         credit_status
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'DELIVERED', NOW(), NOW(), NOW(), ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'DELIVERED', NOW(), NOW(), NOW(), ?, ?, ?)
       `,
       [
         agencyId,
         customerId,
         numericDriverId,
         normalizedClientTxId,
+        requestedBookingNumber,
         addressId,
         finalAmount,
         transportationCharge,
@@ -1992,6 +2193,39 @@ export const createDriverSale = async (req, res) => {
       finalCustomerType = CUSTOMER_TYPE.EXISTING;
     }
 
+    let iocBookingUpdate = null;
+    if (lockedBooking) {
+      const [bookingUpdateResult] = await connection.execute(
+        `
+        UPDATE ioc_pending_bookings
+        SET status = 'DELIVERED',
+            delivered_at = NOW(),
+            delivered_sale_id = ?,
+            delivered_by_driver_id = ?
+        WHERE id = ? AND status = 'PENDING'
+        `,
+        [saleId, numericDriverId, lockedBooking.id],
+      );
+
+      if (!bookingUpdateResult.affectedRows) {
+        await connection.rollback();
+        return res.status(409).json({
+          success: false,
+          code: "BOOKING_ALREADY_DELIVERED",
+          message: "This Booking Is Already Delivered",
+        });
+      }
+
+      const bookingSummary = await getIocBookingSummaryStats(connection, agencyId);
+      iocBookingUpdate = {
+        bookingNumber: lockedBooking.booking_number,
+        consumerNumber: lockedBooking.consumer_number,
+        status: "DELIVERED",
+        pendingBookingsCount: bookingSummary.pendingBookings,
+        deliveredBookingsCount: bookingSummary.deliveredBookings,
+      };
+    }
+
     await connection.commit();
 
     return res.status(201).json({
@@ -2000,6 +2234,9 @@ export const createDriverSale = async (req, res) => {
       data: {
         saleId,
         customerId,
+        consumerNumber: effectiveConsumerNumber,
+        bookingNumber: requestedBookingNumber,
+        booking: iocBookingUpdate,
         customerType: finalCustomerType,
         canReturnCylinder: canCustomerReturnCylinder(finalCustomerType),
         addressId,

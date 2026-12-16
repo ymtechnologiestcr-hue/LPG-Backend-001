@@ -5,6 +5,11 @@ import path from "path";
 import os from "os";
 import { bulkUploadCustomers } from "../controllers/customerBulkUploadController.js";
 import {
+  previewIocPendingBookings,
+  uploadIocPendingBookings,
+} from "../controllers/iocBookingController.js";
+import { uploadSingleExcelFile } from "../middleware/uploadExcelMiddleware.js";
+import {
   startPurchaseTrip,
   submitPurchaseTrip,
   startEmptyCylinderTrip,
@@ -233,22 +238,12 @@ router.get("/download", async (req, res) => {
   }
 });
 
-const excelUpload = multer({
-  dest: os.tmpdir(),
-  fileFilter: (_req, file, cb) => {
-    if (
-      !file.mimetype.includes("excel") &&
-      !file.mimetype.includes("spreadsheetml") &&
-      !file.originalname.match(/\.(xlsx|xls|csv)$/)
-    ) {
-      return cb(new Error("Only Excel files are allowed"));
-    }
-    cb(null, true);
-  },
-});
-
 // POST /api/upload/bulk-customers → parses Excel and inserts into DB
-router.post("/bulk-customers", excelUpload.single("file"), bulkUploadCustomers);
+router.post("/bulk-customers", uploadSingleExcelFile("file"), bulkUploadCustomers);
+
+// IOC Pending Booking Excel preview & upload aliases
+router.post("/ioc-bookings/preview", uploadSingleExcelFile("file"), previewIocPendingBookings);
+router.post("/ioc-bookings", uploadSingleExcelFile("file"), uploadIocPendingBookings);
 
 // POST /api/upload/image → uploads to Vercel Blob
 router.post("/image", imageUpload.single("image"), async (req, res) => {
