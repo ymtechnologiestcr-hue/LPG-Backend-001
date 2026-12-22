@@ -101,6 +101,243 @@ export const getIocOtpSummary = async (req, res) => {
   }
 };
 
+const normalizeMatchKey = (value) =>
+  String(value ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, "");
+
+const normalizePhoneLast10 = (value) => {
+  const digits = String(value ?? "").replace(/\D/g, "");
+  return digits.length >= 10 ? digits.slice(-10) : digits;
+};
+
+const pickPreferredBooking = (existing, candidate) => {
+  if (!existing) return candidate;
+  const existingPending = String(existing.status || "").toUpperCase() === "PENDING";
+  const candidatePending = String(candidate.status || "").toUpperCase() === "PENDING";
+  if (candidatePending && !existingPending) return candidate;
+  if (existingPending && !candidatePending) return existing;
+
+  const existingTs = new Date(existing.updated_at || existing.created_at || 0).getTime();
+  const candidateTs = new Date(candidate.updated_at || candidate.created_at || 0).getTime();
+  if (candidateTs !== existingTs) {
+    return candidateTs > existingTs ? candidate : existing;
+  }
+  return Number(candidate.id || 0) > Number(existing.id || 0) ? candidate : existing;
+};
+
+const enrichOtpRowsWithBookings = async (connection, agencyId, rows) => {
+  if (!Array.isArray(rows) || !rows.length) return [];
+
+  const saleIds = new Set();
+  const consumerNumbers = new Set();
+  const consumerIds = new Set();
+  const mobileNumbers = new Set();
+
+  for (const row of rows) {
+    if (row.sale_id) saleIds.add(Number(row.sale_id));
+    const cn = String(row.consumer_number || "").trim();
+    if (cn) consumerNumbers.add(cn);
+    const cid = String(row.consumer_id || "").trim();
+    if (cid) consumerIds.add(cid);
+    const ph = String(row.customer_phone || "").trim();
+    if (ph) {
+      mobileNumbers.add(ph);
+      const last10 = normalizePhoneLast10(ph);
+      if (last10) mobileNumbers.add(last10);
+    }
+  }
+
+  const conditions = [];
+  const params = [agencyId];
+
+  if (saleIds.size) {
+    const arr = Array.from(saleIds);
+    conditions.push(`delivered_sale_id IN (${arr.map(() => "?").join(",")})`);
+    params.push(...arr);
+  }
+  if (consumerNumbers.size) {
+    const arr = Array.from(consumerNumbers);
+    conditions.push(`consumer_number IN (${arr.map(() => "?").join(",")})`);
+    params.push(...arr);
+  }
+  if (consumerIds.size) {
+    const arr = Array.from(consumerIds);
+    conditions.push(`consumer_id IN (${arr.map(() => "?").join(",")})`);
+    params.push(...arr);
+  }
+  if (mobileNumbers.size) {
+    const arr = Array.from(mobileNumbers);
+    conditions.push(`customer_mobile IN (${arr.map(() => "?").join(",")})`);
+    params.push(...arr);
+  }
+
+  const bySaleId = new Map();
+  const byConsumerNumber = new Map();
+  const byConsumerId = new Map();
+  const byMobile = new Map();
+  const byBookingNumber = new Map();
+
+  // Also include direct booking_number lookups from sales so we can attach booking status/mobile
+  const directBookingNumbers = new Set();
+  for (const row of rows) {
+    const bn = String(row.sale_booking_number || "").trim();
+    if (bn) directBookingNumbers.add(bn);
+  }
+  if (directBookingNumbers.size) {
+    const arr = Array.from(directBookingNumbers);
+    conditions.push(`booking_number IN (${arr.map(() => "?").join(",")})`);
+    params.push(...arr);
+  }
+
+  if (conditions.length) {
+    const [bookingRows] = await connection.query(
+      `
+      SELECT
+        id,
+        booking_number,
+        consumer_number,
+        consumer_id,
+        customer_name,
+        customer_mobile,
+        status,
+        delivered_sale_id,
+        created_at,
+        updated_at
+      FROM ioc_pending_bookings
+      WHERE agency_id = ?
+        AND (${conditions.join(" OR ")})
+      ORDER BY
+        CASE WHEN status = 'PENDING' THEN 0 ELSE 1 END,
+        updated_at DESC,
+        id DESC
+      `,
+      params
+    );
+
+    for (const bk of bookingRows) {
+      if (bk.booking_number) {
+        const key = normalizeMatchKey(bk.booking_number);
+        byBookingNumber.set(key, pickPreferredBooking(byBookingNumber.get(key), bk));
+      }
+      if (bk.delivered_sale_id) {
+        const sid = Number(bk.delivered_sale_id);
+        bySaleId.set(sid, pickPreferredBooking(bySaleId.get(sid), bk));
+      }
+      if (bk.consumer_number) {
+        const cnKey = normalizeMatchKey(bk.consumer_number);
+        byConsumerNumber.set(cnKey, pickPreferredBooking(byConsumerNumber.get(cnKey), bk));
+      }
+      if (bk.consumer_id) {
+        const cidKey = normalizeMatchKey(bk.consumer_id);
+        byConsumerId.set(cidKey, pickPreferredBooking(byConsumerId.get(cidKey), bk));
+      }
+      if (bk.customer_mobile) {
+        const rawKey = normalizeMatchKey(bk.customer_mobile);
+        const last10 = normalizePhoneLast10(bk.customer_mobile);
+        byMobile.set(rawKey, pickPreferredBooking(byMobile.get(rawKey), bk));
+        if (last10) {
+          byMobile.set(last10, pickPreferredBooking(byMobile.get(last10), bk));
+        }
+      }
+    }
+  }
+
+  return rows.map((row) => {
+    const directBookingNo = String(row.sale_booking_number || "").trim() || null;
+    const directBooking = directBookingNo
+      ? byBookingNumber.get(normalizeMatchKey(directBookingNo)) || null
+      : null;
+    const saleLinkedBooking = row.sale_id
+      ? bySaleId.get(Number(row.sale_id)) || null
+      : null;
+    const consumerNoKey = normalizeMatchKey(row.consumer_number);
+    const consumerIdKey = normalizeMatchKey(row.consumer_id);
+    const phoneKey = normalizeMatchKey(row.customer_phone);
+    const phoneLast10 = normalizePhoneLast10(row.customer_phone);
+
+    const mappedBooking =
+      directBooking ||
+      saleLinkedBooking ||
+      (consumerNoKey ? byConsumerNumber.get(consumerNoKey) : null) ||
+      (consumerIdKey ? byConsumerId.get(consumerIdKey) : null) ||
+      (phoneKey ? byMobile.get(phoneKey) : null) ||
+      (phoneLast10 ? byMobile.get(phoneLast10) : null) ||
+      null;
+
+    const resolvedBookingNumber =
+      directBookingNo || mappedBooking?.booking_number || null;
+    const bookingSource = directBookingNo || saleLinkedBooking
+      ? "SALE"
+      : mappedBooking
+      ? "EXCEL_MAPPING"
+      : null;
+
+    return {
+      ...row,
+      otp: row.otp === "" ? "OTP Skipped" : row.otp,
+      customer_phone: row.customer_phone || mappedBooking?.customer_mobile || null,
+      booking_number: resolvedBookingNumber,
+      booking_status: mappedBooking?.status || (directBookingNo ? "DELIVERED" : null),
+      booking_source: bookingSource,
+    };
+  });
+};
+
+const buildOtpSelectSql = (whereClause) => `
+  SELECT
+    dso.id,
+    dso.sale_id,
+    dso.otp,
+    dso.status,
+    DATE_FORMAT(${toIstSql("dso.created_at")}, '%d/%m/%Y, %H:%i:%s') AS created_at_formatted,
+    cu.name AS customer_name,
+    cu.phone AS customer_phone,
+    cu.consumer_number AS consumer_number,
+    cu.consumer_id AS consumer_id,
+    s.booking_number AS sale_booking_number,
+    s.payment_method AS payment_method,
+    s.driver_id,
+    du.name AS driver_name,
+    (
+      SELECT COALESCE(GROUP_CONCAT(DISTINCT pr.name SEPARATOR ', '), '14.2 KG Domestic')
+      FROM sales_items si
+      INNER JOIN products pr ON pr.id = si.product_id
+      WHERE si.sale_id = dso.sale_id
+    ) AS item_name,
+    (
+      SELECT COALESCE(SUM(si.quantity), 1)
+      FROM sales_items si
+      WHERE si.sale_id = dso.sale_id
+    ) AS quantity,
+    CASE
+      WHEN s.payment_method = 'ONLINE' THEN 'Direct'
+      WHEN EXISTS (SELECT 1 FROM payments pm WHERE pm.sale_id = s.id AND pm.type = 'COMPANY') THEN 'Direct'
+      WHEN s.payment_method = 'UPI' AND NOT EXISTS (SELECT 1 FROM payments pm WHERE pm.sale_id = s.id AND pm.type = 'DRIVER') THEN 'Direct'
+      ELSE 'Indirect'
+    END AS settlement,
+    (
+      SELECT COALESCE(
+        CASE
+          WHEN COUNT(DISTINCT pr.type) > 1 THEN 'Mixed'
+          ELSE MAX(CASE WHEN pr.type = 'COMMERCIAL' THEN 'Commercial' ELSE 'Domestic' END)
+        END,
+        'Domestic'
+      )
+      FROM sales_items si
+      INNER JOIN products pr ON pr.id = si.product_id
+      WHERE si.sale_id = dso.sale_id
+    ) AS category
+  FROM driver_sale_otps dso
+  INNER JOIN sales s ON s.id = dso.sale_id
+  LEFT JOIN users cu ON cu.id = s.customer_id
+  LEFT JOIN drivers d ON d.id = s.driver_id
+  LEFT JOIN users du ON du.id = d.user_id
+  ${whereClause}
+  ORDER BY dso.created_at DESC, dso.id DESC
+`;
+
 export const listIocOtps = async (req, res) => {
   const connection = await db.getConnection();
 
@@ -130,63 +367,8 @@ export const listIocOtps = async (req, res) => {
 
     const whereClause = filters.length ? `WHERE ${filters.join(" AND ")}` : "";
 
-    const [rows] = await connection.query(
-      `
-      SELECT
-        dso.id,
-        dso.sale_id,
-        dso.otp,
-        dso.status,
-        DATE_FORMAT(${toIstSql("dso.created_at")}, '%d/%m/%Y, %H:%i:%s') AS created_at_formatted,
-        cu.name AS customer_name,
-        cu.phone AS customer_phone,
-        cu.consumer_number AS consumer_number,
-        s.driver_id,
-        du.name AS driver_name,
-        (
-          SELECT COALESCE(GROUP_CONCAT(DISTINCT pr.name SEPARATOR ', '), '14.2 KG Domestic')
-          FROM sales_items si
-          INNER JOIN products pr ON pr.id = si.product_id
-          WHERE si.sale_id = dso.sale_id
-        ) AS item_name,
-        (
-          SELECT COALESCE(SUM(si.quantity), 1)
-          FROM sales_items si
-          WHERE si.sale_id = dso.sale_id
-        ) AS quantity,
-        CASE
-          WHEN s.payment_method = 'ONLINE' THEN 'Direct'
-          WHEN EXISTS (SELECT 1 FROM payments pm WHERE pm.sale_id = s.id AND pm.type = 'COMPANY') THEN 'Direct'
-          WHEN s.payment_method = 'UPI' AND NOT EXISTS (SELECT 1 FROM payments pm WHERE pm.sale_id = s.id AND pm.type = 'DRIVER') THEN 'Direct'
-          ELSE 'Indirect'
-        END AS settlement,
-        (
-          SELECT COALESCE(
-            CASE
-              WHEN COUNT(DISTINCT pr.type) > 1 THEN 'Mixed'
-              ELSE MAX(CASE WHEN pr.type = 'COMMERCIAL' THEN 'Commercial' ELSE 'Domestic' END)
-            END,
-            'Domestic'
-          )
-          FROM sales_items si
-          INNER JOIN products pr ON pr.id = si.product_id
-          WHERE si.sale_id = dso.sale_id
-        ) AS category
-      FROM driver_sale_otps dso
-      INNER JOIN sales s ON s.id = dso.sale_id
-      LEFT JOIN users cu ON cu.id = s.customer_id
-      LEFT JOIN drivers d ON d.id = s.driver_id
-      LEFT JOIN users du ON du.id = d.user_id
-      ${whereClause}
-      ORDER BY dso.created_at DESC, dso.id DESC
-      `,
-      params
-    );
-
-    const processedRows = rows.map((row) => ({
-      ...row,
-      otp: row.otp === "" ? "OTP Skipped" : row.otp,
-    }));
+    const [rows] = await connection.query(buildOtpSelectSql(whereClause), params);
+    const processedRows = await enrichOtpRowsWithBookings(connection, agencyId, rows);
 
     return res.status(200).json({
       success: true,
@@ -197,6 +379,52 @@ export const listIocOtps = async (req, res) => {
     return res.status(500).json({
       success: false,
       message: "Failed to fetch IOC OTPs",
+      error: error.message,
+    });
+  } finally {
+    connection.release();
+  }
+};
+
+export const getIocOtpDetails = async (req, res) => {
+  const connection = await db.getConnection();
+
+  try {
+    const agencyId = req.user?.agency_id || 1;
+    const otpId = Number(req.params.id);
+
+    if (!otpId) {
+      return res.status(400).json({
+        success: false,
+        message: "Valid OTP id is required",
+      });
+    }
+
+    const [rows] = await connection.query(
+      buildOtpSelectSql(
+        "WHERE dso.id = ? AND (s.agency_id = ? OR dso.agency_id = ? OR du.agency_id = ?)"
+      ),
+      [otpId, agencyId, agencyId, agencyId]
+    );
+
+    if (!rows.length) {
+      return res.status(404).json({
+        success: false,
+        message: "IOC OTP record not found",
+      });
+    }
+
+    const [enriched] = await enrichOtpRowsWithBookings(connection, agencyId, rows);
+
+    return res.status(200).json({
+      success: true,
+      data: enriched,
+    });
+  } catch (error) {
+    console.error("getIocOtpDetails error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to fetch IOC OTP details",
       error: error.message,
     });
   } finally {

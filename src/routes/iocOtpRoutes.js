@@ -1,6 +1,7 @@
 import express from "express";
 import {
   addIocOtp,
+  getIocOtpDetails,
   getIocOtpSummary,
   listIocOtps,
   markIocOtpSent,
@@ -10,6 +11,7 @@ const router = express.Router();
 
 router.get("/summary", getIocOtpSummary);
 router.get("/", listIocOtps);
+router.get("/:id/details", getIocOtpDetails);
 router.post("/", addIocOtp);
 router.patch("/:id/mark-sent", markIocOtpSent);
 
