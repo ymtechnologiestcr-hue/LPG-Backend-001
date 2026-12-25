@@ -9,6 +9,7 @@ import {
   closeCashierDay,
   recordOfficeSale,
   recordOfficeExpense,
+  deleteOfficeExpense,
   getTodayOfficeSales,
   getTodayOfficeExpenses,
   getCashOutExpenseRequests,
@@ -42,6 +43,20 @@ import {
   getCashierClosingCashReport,
   submitCashierClosingCashReport,
 } from "../controllers/cashierReportsController.js";
+import {
+  getCashierPurchaseCatalog,
+  getCashierDriverPurchases,
+  settleCashierDriverPurchase,
+  getCashierOfficePurchases,
+  createCashierOfficePurchase,
+  settleCashierPurchaseCredit,
+  getCashierPurchaseCreditHistory,
+} from "../controllers/cashierPurchaseController.js";
+import {
+  getDepositsReport,
+  getCashierOnlineSalesOverview,
+  reconcileCashierOnlineSales,
+} from "../controllers/cashierFinanceController.js";
 
 const router = express.Router();
 
@@ -62,6 +77,7 @@ router.post("/opening", startCashierDay);
 router.post("/closing", closeCashierDay);
 router.post("/office-sale", recordOfficeSale);
 router.post("/office-expense", recordOfficeExpense);
+router.delete("/office-expenses/:id", deleteOfficeExpense);
 router.get("/expense-requests", getCashOutExpenseRequests);
 router.put("/expense-requests/:expenseId", reviewCashOutExpenseRequest);
 router.post("/other-payments", recordOtherPayment);
@@ -78,6 +94,22 @@ router.get("/receipts/recent", getRecentCashierReceipts);
 router.get("/credit-sales", getCashierCreditSales);
 router.post("/credit-sales/:saleId/settle", settleCashierCreditSale);
 router.get("/credit-sales/:saleId/history", getCashierCreditSalePaymentHistory);
+
+// Req 3: Purchase Tab (Driver Purchase + Office Purchase + Credit Settlement)
+router.get("/purchases/catalog", getCashierPurchaseCatalog);
+router.get("/purchases/driver", getCashierDriverPurchases);
+router.post("/purchases/driver/:loadId/settle", settleCashierDriverPurchase);
+router.get("/purchases/office", getCashierOfficePurchases);
+router.post("/purchases/office", createCashierOfficePurchase);
+router.post("/purchases/credit/settle", settleCashierPurchaseCredit);
+router.get("/purchases/credit/:sourceType/:referenceId/history", getCashierPurchaseCreditHistory);
+
+// Req 11: Deposits Report
+router.get("/reports/deposits", getDepositsReport);
+
+// Req 13: Online Sales Bulk Reconciliation
+router.get("/online-sales", getCashierOnlineSalesOverview);
+router.post("/online-sales/reconcile", reconcileCashierOnlineSales);
 router.get("/cash-flow/today", getTodaysCashFlow);
 router.get("/cash-flow/entries", getCashFlowEntriesByDate);
 router.get("/customers/find", findCustomerForCashierApp);

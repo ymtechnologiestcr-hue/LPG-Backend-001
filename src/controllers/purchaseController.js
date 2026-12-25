@@ -7,6 +7,7 @@ import { recordPurchaseInDailySnapshot } from "../utils/stockLedger.js";
 import {
   getAgencyProductFilterParams,
   getAgencyProductSqlFilter,
+  getGodownVisibleProductFilter,
   resolveOrCreateAgencyStockAreaId,
 } from "../utils/agencyStockScope.js";
 import { resolvePublicMediaUrl } from "../utils/mediaUrl.js";
@@ -402,6 +403,7 @@ export const getPurchaseBootstrap = async (req, res) => {
         FROM products p
         LEFT JOIN categories c ON c.id = p.category_id
         WHERE ${getAgencyProductSqlFilter("p")}
+          AND ${getGodownVisibleProductFilter("p", "c")}
         ORDER BY p.type ASC, p.name ASC
         `,
         getAgencyProductFilterParams(req.user.agency_id),
@@ -1321,10 +1323,12 @@ export const createPurchaseLoad = async (req, res) => {
     const placeholders = productIds.map(() => "?").join(",");
     const [productRows] = await connection.query(
       `
-      SELECT id, type
+      SELECT p.id, p.type
       FROM products p
-      WHERE id IN (${placeholders})
+      LEFT JOIN categories c ON c.id = p.category_id
+      WHERE p.id IN (${placeholders})
         AND ${getAgencyProductSqlFilter("p")}
+        AND ${getGodownVisibleProductFilter("p", "c")}
       `,
       [...productIds, ...getAgencyProductFilterParams(req.user.agency_id)],
     );
@@ -1537,10 +1541,12 @@ export const updatePurchaseLoad = async (req, res) => {
     const placeholders = productIds.map(() => "?").join(",");
     const [productRows] = await connection.query(
       `
-      SELECT id, type
+      SELECT p.id, p.type
       FROM products p
-      WHERE id IN (${placeholders})
+      LEFT JOIN categories c ON c.id = p.category_id
+      WHERE p.id IN (${placeholders})
         AND ${getAgencyProductSqlFilter("p")}
+        AND ${getGodownVisibleProductFilter("p", "c")}
       `,
       [...productIds, ...getAgencyProductFilterParams(req.user.agency_id)],
     );

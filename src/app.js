@@ -29,6 +29,7 @@ import emptyCylinderLoadRoutes from "./routes/emptyCylinderLoadRoutes.js";
 import razorpayRoutes from "./routes/razorpayRoutes.js";
 import manualPaymentRoutes from "./routes/manualPaymentRoutes.js";
 import reportsRoutes from "./routes/reportsRoutes.js";
+import safetyCheckRoutes from "./routes/safetyCheckRoutes.js";
 import { ensureSchemaUpdated } from "./utils/schemaMigrations.js";
 
 const app = express();
@@ -134,6 +135,7 @@ app.use("/api/name-changes", nameChangeRoutes);
 app.use("/api/ioc-otps", iocOtpRoutes);
 app.use("/api/empty-cylinder-loads", emptyCylinderLoadRoutes);
 app.use("/api/reports", reportsRoutes);
+app.use("/api/safety-checks", safetyCheckRoutes);
 app.use("/api", razorpayRoutes);
 app.use("/api", manualPaymentRoutes);
 

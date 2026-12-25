@@ -69,6 +69,24 @@ export const getAgencyProductFilterParams = (agencyId) => {
 };
 
 /**
+ * Excludes office-only stock categories/items (such as NFRA / NFR) from
+ * Godown Manager and Purchase Driver screens & dropdowns.
+ */
+export const isOfficeOnlyCategoryName = (name = "") => {
+  const normalized = String(name || "").trim().toUpperCase();
+  return normalized === "NFRA" || normalized === "NFR";
+};
+
+export const getGodownVisibleProductFilter = (
+  productAlias = "p",
+  categoryAlias = "c"
+) => `(
+  COALESCE(${productAlias}.is_office_only, 0) = 0
+  AND COALESCE(${categoryAlias}.is_office_only, 0) = 0
+  AND UPPER(TRIM(COALESCE(${categoryAlias}.name, ''))) NOT IN ('NFRA', 'NFR')
+)`;
+
+/**
  * Resolves a valid `stock_areas.id` belonging to `agencyId`, creating a default
  * stock area for that agency if none exists yet so foreign keys never fail.
  */

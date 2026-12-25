@@ -1,4 +1,5 @@
 import express from "express";
+import { getDepositsReport } from "../controllers/cashierFinanceController.js";
 import {
 	getOwnerDashboard,
 	getOwnerDashboardInsights,
@@ -40,6 +41,7 @@ import {
 	getOwnerMonthlyPnlStatement,
 	getOwnerComplaintsLogReport,
 	getOwnerCashFlowReport,
+	getOwnerDefectiveCylindersReport,
 } from "../controllers/ownerReportsController.js";
 
 const router = express.Router();
@@ -93,5 +95,7 @@ router.get("/reports/driver-performance", getOwnerDriverPerformanceReport);
 router.get("/reports/pnl-statement", getOwnerMonthlyPnlStatement);
 router.get("/reports/complaints-log", getOwnerComplaintsLogReport);
 router.get("/reports/cash-flow", getOwnerCashFlowReport);
+router.get("/reports/deposits", getDepositsReport);
+router.get("/reports/defective-cylinders", getOwnerDefectiveCylindersReport);
 
 export default router;

@@ -27,7 +27,13 @@ import {
     approveTransferEmptyReturn,
     cancelStockOutLoad,
     getCommercialDriverBookings,
-    approveCommercialDriverBooking
+    approveCommercialDriverBooking,
+    getDefectiveDamageTypes,
+    createDefectiveDamageType,
+    getPdcRegister,
+    createPdcRegisterEntry,
+    getSqcRegister,
+    createSqcRegisterEntry
 } from "../controllers/godownController.js";
 
 const router = express.Router();
@@ -62,5 +68,17 @@ router.put("/transfer-empty-returns/approve", approveTransferEmptyReturn);
 router.put("/stock-out-loads/:loadId/cancel", cancelStockOutLoad);
 router.get("/commercial-bookings", getCommercialDriverBookings);
 router.put("/commercial-bookings/:bookingId/approve", approveCommercialDriverBooking);
+
+// Req 6.4: Defective Damage / Leakage Types
+router.get("/damage-types", getDefectiveDamageTypes);
+router.post("/damage-types", createDefectiveDamageType);
+
+// Req 8: PDC Register
+router.get("/pdc-register", getPdcRegister);
+router.post("/pdc-register", createPdcRegisterEntry);
+
+// Req 9: SQC Register
+router.get("/sqc-register", getSqcRegister);
+router.post("/sqc-register", createSqcRegisterEntry);
 
 export default router;

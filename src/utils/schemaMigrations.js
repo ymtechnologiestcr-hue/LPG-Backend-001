@@ -500,6 +500,334 @@ export const ensureSchemaUpdated = async (executor = db) => {
         );
       }
 
+      // Helper for safe idempotent column additions
+      const getColSet = async (tableName) => {
+        const [cols] = await executor.query(
+          `SELECT COLUMN_NAME, COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?`,
+          [tableName]
+        );
+        return new Map(cols.map((c) => [c.COLUMN_NAME, c.COLUMN_TYPE]));
+      };
+
+      // --- Req 1: Office-only / NFRA category visibility ---
+      const req1CatCols = await getColSet("categories");
+      if (req1CatCols.size && !req1CatCols.has("is_office_only")) {
+        await executor.query(
+          "ALTER TABLE categories ADD COLUMN is_office_only TINYINT(1) NOT NULL DEFAULT 0"
+        );
+      }
+      await executor.query(
+        "UPDATE categories SET is_office_only = 1 WHERE UPPER(TRIM(name)) IN ('NFRA', 'NFR') AND is_office_only = 0"
+      );
+
+      const req1ProdCols = await getColSet("products");
+      if (req1ProdCols.size && !req1ProdCols.has("is_office_only")) {
+        await executor.query(
+          "ALTER TABLE products ADD COLUMN is_office_only TINYINT(1) NOT NULL DEFAULT 0"
+        );
+      }
+
+      // --- Req 3: Cashier Purchase Tab (Driver Purchase + Office Purchase + Credit Settlement) ---
+      const plCols = await getColSet("purchase_loads");
+      if (plCols.size) {
+        if (!plCols.has("invoice_amount")) {
+          await executor.query("ALTER TABLE purchase_loads ADD COLUMN invoice_amount DECIMAL(12,2) NULL");
+        }
+        if (!plCols.has("taxable_value")) {
+          await executor.query("ALTER TABLE purchase_loads ADD COLUMN taxable_value DECIMAL(12,2) NULL");
+        }
+        if (!plCols.has("gst_amount")) {
+          await executor.query("ALTER TABLE purchase_loads ADD COLUMN gst_amount DECIMAL(12,2) NULL");
+        }
+        if (!plCols.has("settlement_mode")) {
+          await executor.query("ALTER TABLE purchase_loads ADD COLUMN settlement_mode VARCHAR(20) NULL");
+        }
+        if (!plCols.has("settlement_status")) {
+          await executor.query("ALTER TABLE purchase_loads ADD COLUMN settlement_status ENUM('PENDING','PARTIAL','SETTLED') NOT NULL DEFAULT 'PENDING'");
+        }
+        if (!plCols.has("amount_paid")) {
+          await executor.query("ALTER TABLE purchase_loads ADD COLUMN amount_paid DECIMAL(12,2) NOT NULL DEFAULT 0.00");
+        }
+        if (!plCols.has("settled_by")) {
+          await executor.query("ALTER TABLE purchase_loads ADD COLUMN settled_by INT NULL");
+        }
+        if (!plCols.has("settled_at")) {
+          await executor.query("ALTER TABLE purchase_loads ADD COLUMN settled_at TIMESTAMP NULL");
+        }
+        if (!plCols.has("cashier_remarks")) {
+          await executor.query("ALTER TABLE purchase_loads ADD COLUMN cashier_remarks TEXT NULL");
+        }
+      }
+
+      await executor.query(`
+        CREATE TABLE IF NOT EXISTS office_purchases (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          agency_id INT NOT NULL,
+          purchase_number VARCHAR(60) NULL,
+          party_name VARCHAR(200) NOT NULL,
+          invoice_number VARCHAR(100) NULL,
+          product_id INT NULL,
+          category_name VARCHAR(120) NULL,
+          item_name VARCHAR(200) NOT NULL,
+          rate DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+          quantity DECIMAL(12,3) NOT NULL DEFAULT 1.000,
+          gst_rate DECIMAL(5,2) NOT NULL DEFAULT 0.00,
+          taxable_value DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+          gst_amount DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+          total_amount DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+          settlement_mode ENUM('CASH','BANK','CREDIT') NOT NULL DEFAULT 'CASH',
+          settlement_status ENUM('PENDING','PARTIAL','SETTLED') NOT NULL DEFAULT 'SETTLED',
+          amount_paid DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+          purchase_date DATE NOT NULL,
+          notes TEXT NULL,
+          created_by INT NULL,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+          INDEX idx_office_purchases_agency_date (agency_id, purchase_date)
+        )
+      `);
+
+      await executor.query(`
+        CREATE TABLE IF NOT EXISTS purchase_credit_payments (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          agency_id INT NOT NULL,
+          source_type ENUM('DRIVER','OFFICE') NOT NULL,
+          reference_id INT NOT NULL,
+          amount DECIMAL(12,2) NOT NULL,
+          payment_mode ENUM('CASH','BANK') NOT NULL DEFAULT 'CASH',
+          payment_reference VARCHAR(120) NULL,
+          notes TEXT NULL,
+          payment_date DATE NOT NULL,
+          recorded_by INT NULL,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          INDEX idx_purch_credit_ref (agency_id, source_type, reference_id),
+          INDEX idx_purch_credit_date (agency_id, payment_date)
+        )
+      `);
+
+      // --- Req 4: Fix missing agency_id on customer_transfer_agencies ---
+      const ctaCols = await getColSet("customer_transfer_agencies");
+      if (ctaCols.size && !ctaCols.has("agency_id")) {
+        await executor.query("ALTER TABLE customer_transfer_agencies ADD COLUMN agency_id INT NULL AFTER id");
+      }
+
+      // --- Req 6: Complaint acceptance, zero-value replacement, defective damage types & details ---
+      const ccCols = await getColSet("customer_complaints");
+      if (ccCols.size) {
+        if (!ccCols.has("accepted_at")) {
+          await executor.query("ALTER TABLE customer_complaints ADD COLUMN accepted_at TIMESTAMP NULL");
+        }
+        if (!ccCols.has("accepted_by")) {
+          await executor.query("ALTER TABLE customer_complaints ADD COLUMN accepted_by INT NULL");
+        }
+        if (!ccCols.has("resolution_sale_id")) {
+          await executor.query("ALTER TABLE customer_complaints ADD COLUMN resolution_sale_id INT NULL");
+        }
+        if (!ccCols.has("resolution_notes")) {
+          await executor.query("ALTER TABLE customer_complaints ADD COLUMN resolution_notes TEXT NULL");
+        }
+      }
+
+      const sCols2 = await getColSet("sales");
+      if (sCols2.size) {
+        if (!sCols2.has("complaint_id")) {
+          await executor.query("ALTER TABLE sales ADD COLUMN complaint_id INT NULL");
+        }
+        if (!sCols2.has("is_complaint_replacement")) {
+          await executor.query("ALTER TABLE sales ADD COLUMN is_complaint_replacement TINYINT(1) NOT NULL DEFAULT 0");
+        }
+      }
+
+      await executor.query(`
+        CREATE TABLE IF NOT EXISTS defective_damage_types (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          agency_id INT NULL,
+          name VARCHAR(120) NOT NULL,
+          is_active TINYINT(1) NOT NULL DEFAULT 1,
+          created_by INT NULL,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          UNIQUE KEY uq_damage_type_agency_name (agency_id, name)
+        )
+      `);
+
+      const defaultDamageTypes = [
+        "Under Weight",
+        "Over Weight",
+        "Valve Leak",
+        "Water Filled",
+        "Pin Broken",
+        "Pin Stuck Closed",
+        "Pin Stuck Open",
+        "Under Weight (sealed)",
+        "Bung Leak (sealed)",
+        "Bung Leak (unsealed)",
+        "Body Leak (sealed)",
+        "Body Leak (unsealed)",
+        "DMC Cylinder (sealed)",
+        "DMC Cylinder (unsealed)",
+        "Unserviceable (dented)",
+      ];
+      for (const dt of defaultDamageTypes) {
+        await executor.query(
+          `INSERT INTO defective_damage_types (agency_id, name, is_active)
+           SELECT NULL, ?, 1
+           WHERE NOT EXISTS (
+             SELECT 1 FROM defective_damage_types WHERE agency_id IS NULL AND LOWER(name) = LOWER(?)
+           )`,
+          [dt, dt]
+        );
+      }
+
+      await executor.query(`
+        CREATE TABLE IF NOT EXISTS defective_cylinder_details (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          agency_id INT NOT NULL,
+          stock_transaction_id INT NULL,
+          reference_id BIGINT NULL,
+          product_id INT NULL,
+          customer_id INT NULL,
+          driver_id INT NULL,
+          damage_type VARCHAR(120) NULL,
+          serial_number VARCHAR(100) NULL,
+          net_weight DECIMAL(8,2) NULL,
+          notes TEXT NULL,
+          assigned_date DATE NULL,
+          recorded_by INT NULL,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+          INDEX idx_def_det_agency (agency_id, created_at),
+          INDEX idx_def_det_st (stock_transaction_id),
+          INDEX idx_def_det_ref (reference_id)
+        )
+      `);
+
+      // --- Req 8: Pre Delivery Check (PDC) Register ---
+      await executor.query(`
+        CREATE TABLE IF NOT EXISTS pdc_registers (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          agency_id INT NOT NULL,
+          check_date DATE NOT NULL,
+          vehicle_number VARCHAR(50) NULL,
+          driver_id INT NULL,
+          driver_name VARCHAR(150) NULL,
+          product_id INT NULL,
+          category_name VARCHAR(150) NULL,
+          trip_no VARCHAR(40) NOT NULL,
+          cylinder_count INT NOT NULL DEFAULT 0,
+          weight_check ENUM('OK','NOT_OK') NOT NULL DEFAULT 'OK',
+          seal_ok ENUM('OK','NOT_OK') NOT NULL DEFAULT 'OK',
+          bung_leak ENUM('NO','YES') NOT NULL DEFAULT 'NO',
+          body_leak ENUM('NO','YES') NOT NULL DEFAULT 'NO',
+          st_due ENUM('NO','YES') NOT NULL DEFAULT 'NO',
+          remarks TEXT NULL,
+          created_by INT NULL,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+          INDEX idx_pdc_agency_date (agency_id, check_date)
+        )
+      `);
+
+      // --- Req 9: Statistical Quality Check (SQC) Register ---
+      await executor.query(`
+        CREATE TABLE IF NOT EXISTS sqc_registers (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          agency_id INT NOT NULL,
+          load_id INT NULL,
+          trip_id INT NULL,
+          product_id INT NULL,
+          check_date DATE NOT NULL,
+          truck_number VARCHAR(50) NULL,
+          invoice_number VARCHAR(100) NULL,
+          invoice_date DATE NULL,
+          total_quantity INT NULL,
+          drawn_by VARCHAR(150) NULL,
+          serial_number VARCHAR(100) NULL,
+          test_date VARCHAR(50) NULL,
+          presence_of_seal ENUM('YES','NO') NOT NULL DEFAULT 'YES',
+          bung_leak ENUM('NO','YES') NOT NULL DEFAULT 'NO',
+          body_leak ENUM('NO','YES') NOT NULL DEFAULT 'NO',
+          gross_weight DECIMAL(8,2) NULL,
+          tare_weight DECIMAL(8,2) NULL,
+          net_weight DECIMAL(8,2) NULL,
+          remarks TEXT NULL,
+          created_by INT NULL,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+          INDEX idx_sqc_agency_date (agency_id, check_date),
+          INDEX idx_sqc_load (load_id)
+        )
+      `);
+
+      // --- Req 13: Bulk IOC Online Sales Reconciliation ---
+      await executor.query(`
+        CREATE TABLE IF NOT EXISTS online_sales_reconciliations (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          agency_id INT NOT NULL,
+          reconciliation_date DATE NOT NULL,
+          period_start DATE NOT NULL,
+          period_end DATE NOT NULL,
+          expected_amount DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+          received_amount DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+          difference_amount DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+          reference_no VARCHAR(120) NULL,
+          notes TEXT NULL,
+          status ENUM('MATCHED','SHORT','EXCESS') NOT NULL DEFAULT 'MATCHED',
+          recorded_by INT NULL,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+          INDEX idx_online_recon_agency_date (agency_id, reconciliation_date)
+        )
+      `);
+
+      // --- Req 14: Office Expense Entry Redesign ---
+      const oeCols = await getColSet("office_expenses");
+      if (oeCols.size) {
+        const catType = String(oeCols.get("category") || "").toLowerCase();
+        if (catType.includes("enum")) {
+          await executor.query(
+            "ALTER TABLE office_expenses MODIFY COLUMN category VARCHAR(100) NOT NULL"
+          );
+        }
+        if (!oeCols.has("vehicle_number")) {
+          await executor.query("ALTER TABLE office_expenses ADD COLUMN vehicle_number VARCHAR(60) NULL");
+        }
+        if (!oeCols.has("expense_type")) {
+          await executor.query("ALTER TABLE office_expenses ADD COLUMN expense_type VARCHAR(80) NULL");
+        }
+        if (!oeCols.has("voucher_number")) {
+          await executor.query("ALTER TABLE office_expenses ADD COLUMN voucher_number VARCHAR(80) NULL");
+        }
+        if (!oeCols.has("receipt_name")) {
+          await executor.query("ALTER TABLE office_expenses ADD COLUMN receipt_name VARCHAR(200) NULL");
+        }
+        if (!oeCols.has("expense_date")) {
+          await executor.query("ALTER TABLE office_expenses ADD COLUMN expense_date DATE NULL");
+        }
+      }
+
+      // --- Req 16: Basic Safety Check ---
+      await executor.query(`
+        CREATE TABLE IF NOT EXISTS basic_safety_checks (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          agency_id INT NOT NULL,
+          check_date DATE NOT NULL,
+          customer_id INT NULL,
+          consumer_number VARCHAR(100) NOT NULL,
+          consumer_name VARCHAR(255) NOT NULL,
+          check_interval_years INT NOT NULL DEFAULT 5,
+          tube_changed TINYINT(1) NOT NULL DEFAULT 0,
+          items_changed TEXT NULL,
+          remarks TEXT NULL,
+          next_due_date DATE NULL,
+          conducted_by VARCHAR(150) NULL,
+          created_by INT NULL,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+          INDEX idx_safety_checks_agency_date (agency_id, check_date),
+          INDEX idx_safety_checks_consumer (agency_id, consumer_number)
+        )
+      `);
+
       migrated = true;
       console.log("Schema migration successfully completed.");
     } catch (error) {

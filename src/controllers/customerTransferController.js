@@ -1,5 +1,8 @@
 import db from "../config/db.js";
 import { findCustomerForLookup } from "../utils/customerLookup.js";
+import { ensurePrProductsAndStock } from "./prPenaltyController.js";
+import { resolveOrCreateAgencyStockAreaId } from "../utils/agencyStockScope.js";
+import { syncTodaySnapshotWithLiveStock } from "../utils/stockLedger.js";
 
 const getExistingCustomerSnapshot = async (connection, existingCustomerId) => {
   const [latestConnectionRows] = await connection.query(
@@ -168,6 +171,12 @@ export const lookupTransferCustomer = async (req, res) => {
     }
 
     const snapshot = await getExistingCustomerSnapshot(connection, Number(customer.id));
+    const [existingTransfers] = await connection.query(
+      `SELECT id, status FROM customer_connection_transfers
+       WHERE agency_id = ? AND existing_customer_id = ? AND status IN ('PENDING_MANAGER', 'APPROVED')
+       ORDER BY id DESC LIMIT 1`,
+      [agencyId, Number(customer.id)]
+    );
 
     return res.status(200).json({
       success: true,
@@ -182,6 +191,8 @@ export const lookupTransferCustomer = async (req, res) => {
         address: customer.address,
         productDetails: snapshot.productDetails,
         depositLiability: snapshot.depositLiability,
+        hasActiveTransfer: existingTransfers.length > 0,
+        transferStatus: existingTransfers[0]?.status || null,
       },
     });
   } catch (error) {
@@ -298,6 +309,22 @@ export const createCustomerTransfer = async (req, res) => {
 
     await connection.beginTransaction();
 
+    // Req 5: Prevent multiple transfers for the same customer
+    const [existingTransfers] = await connection.query(
+      `SELECT id, status FROM customer_connection_transfers
+       WHERE agency_id = ? AND existing_customer_id = ? AND status IN ('PENDING_MANAGER', 'APPROVED')
+       LIMIT 1 FOR UPDATE`,
+      [agencyId, Number(existingCustomerId)]
+    );
+    if (existingTransfers.length) {
+      await connection.rollback();
+      return res.status(409).json({
+        success: false,
+        message:
+          "This customer has already been transferred (or has a pending transfer). If this customer returns, please create a New Connection instead.",
+      });
+    }
+
     // No new customer is created — the connection is transferred to an external
     // agency. new_customer_id stays NULL; the agency is recorded separately.
     const [transferResult] = await connection.query(
@@ -348,19 +375,80 @@ export const createCustomerTransfer = async (req, res) => {
       ]
     );
 
+    const stockAreaId = await resolveOrCreateAgencyStockAreaId(connection, agencyId);
+
     // Raise a pending empty-cylinder return request to the godown manager,
-    // mirroring the driver flow. No driver is involved, so driver_id is NULL and
-    // reference_id points at this transfer; the manager approves it from the
-    // Returns screen, which adds the empties into godown stock.
+    // and immediately increment system_empty_quantity so empty system stock
+    // stays accurate before physical godown receipt approval (Req 4).
     if (parsedEmptyProductId && parsedEmptyQty > 0) {
       await connection.query(
         `
         INSERT INTO stock_transactions
           (product_id, stock_area_id, type, quantity, isApproved, reference_id, created_by, driver_id, stock_from, is_defective, agency_id)
-        VALUES (?, NULL, 'EMPTY_RETURN', ?, 0, ?, NULL, NULL, 'default', 0, ?)
+        VALUES (?, ?, 'EMPTY_RETURN', ?, 0, ?, NULL, NULL, 'default', 0, ?)
         `,
-        [parsedEmptyProductId, parsedEmptyQty, transferId, agencyId]
+        [parsedEmptyProductId, stockAreaId, parsedEmptyQty, transferId, agencyId]
       );
+
+      const [[emptyStockRow]] = await connection.query(
+        `SELECT id FROM stock WHERE product_id = ? AND agency_id = ?
+         ORDER BY (stock_area_id = ?) DESC, id ASC LIMIT 1 FOR UPDATE`,
+        [parsedEmptyProductId, agencyId, stockAreaId]
+      );
+      if (emptyStockRow) {
+        await connection.query(
+          `UPDATE stock SET system_empty_quantity = COALESCE(system_empty_quantity, 0) + ?, updated_at = NOW() WHERE id = ?`,
+          [parsedEmptyQty, emptyStockRow.id]
+        );
+      } else {
+        await connection.query(
+          `INSERT INTO stock (product_id, stock_area_id, quantity, system_quantity, empty_quantity, system_empty_quantity, agency_id)
+           VALUES (?, ?, 0, 0, 0, ?, ?)`,
+          [parsedEmptyProductId, stockAreaId, parsedEmptyQty, agencyId]
+        );
+      }
+      try {
+        await syncTodaySnapshotWithLiveStock(connection, agencyId, parsedEmptyProductId, stockAreaId);
+      } catch (snapErr) {
+        console.warn("transfer empty snapshot sync warning:", snapErr.message);
+      }
+    }
+
+    // Req 4: Increase Normal PR stock when Regulator (PR) received is checked
+    if (regulatorReceivedValue === 1) {
+      const { normalPrId } = await ensurePrProductsAndStock(connection, agencyId);
+      const [[prStockRow]] = await connection.query(
+        `SELECT id FROM stock WHERE product_id = ? AND agency_id = ?
+         ORDER BY (stock_area_id = ?) DESC, id ASC LIMIT 1 FOR UPDATE`,
+        [normalPrId, agencyId, stockAreaId]
+      );
+      if (prStockRow) {
+        await connection.query(
+          `UPDATE stock
+           SET quantity = COALESCE(quantity, 0) + 1,
+               system_quantity = COALESCE(system_quantity, 0) + 1,
+               updated_at = NOW()
+           WHERE id = ?`,
+          [prStockRow.id]
+        );
+      } else {
+        await connection.query(
+          `INSERT INTO stock (product_id, stock_area_id, quantity, system_quantity, empty_quantity, system_empty_quantity, agency_id)
+           VALUES (?, ?, 1, 1, 0, 0, ?)`,
+          [normalPrId, stockAreaId, agencyId]
+        );
+      }
+      await connection.query(
+        `INSERT INTO stock_transactions
+         (product_id, stock_area_id, type, quantity, isApproved, reference_id, created_by, driver_id, stock_from, is_defective, agency_id)
+         VALUES (?, ?, 'EMPTY_RETURN', 1, 1, ?, ?, NULL, 'default', 0, ?)`,
+        [normalPrId, stockAreaId, transferId, req.user?.id || null, agencyId]
+      );
+      try {
+        await syncTodaySnapshotWithLiveStock(connection, agencyId, normalPrId, stockAreaId);
+      } catch (snapErr) {
+        console.warn("transfer PR snapshot sync warning:", snapErr.message);
+      }
     }
 
     await connection.commit();

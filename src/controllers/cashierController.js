@@ -478,18 +478,23 @@ const getCashLedger = async (connection, makeDateCond, agency_id) => {
 
   // Date predicates for each stream
   const drvC = makeDateCond("COALESCE(sh.settled_at, sh.created_at)");
+  const onlC = makeDateCond("COALESCE(s.delivered_at, s.created_at)");
   const offC = makeDateCond("p.created_at");
   const prC = makeDateCond("pr.paid_at");
   const ncC = makeDateCond("nc.approved_at");
   const cnC = makeDateCond("cnc.paid_at");
   const crC = makeDateCond("cr.created_at");
   const expC = makeDateCond("e.created_at");
-  const oeC = makeDateCond("COALESCE(oe.created_at, oe.updated_at)");
+  const oeC = makeDateCond("COALESCE(oe.expense_date, oe.created_at, oe.updated_at)");
   const tvC = makeDateCond("t.updated_at");
+  const plC = makeDateCond("COALESCE(pl.settled_at, pl.created_at)");
+  const opC = makeDateCond("COALESCE(op.purchase_date, op.created_at)");
+  const pcpC = makeDateCond("COALESCE(pcp.payment_date, pcp.created_at)");
 
-  // Execute all 9 independent aggregation streams concurrently via pool
+  // Execute all independent aggregation streams concurrently via pool
   const [
     [drv],
+    [onl],
     [off],
     [pr],
     [nc],
@@ -498,22 +503,41 @@ const getCashLedger = async (connection, makeDateCond, agency_id) => {
     [exp],
     [oe],
     [tv],
+    [pl],
+    [op],
+    [pcp],
   ] = await Promise.all([
+    // Driver settlements use the ACTUAL handover mode (`sh.method`):
+    // CASH -> cash, UPI/BANK_TRANSFER -> bank, ONLINE/CARD -> online
     db.query(
       `SELECT
-         COALESCE(SUM(CASE 
-           WHEN s.payment_method IN ('UPI', 'ONLINE') OR sh.method IN ('UPI', 'ONLINE', 'CARD') THEN 0
-           ELSE sh.amount 
+         COALESCE(SUM(CASE
+           WHEN sh.method = 'CASH' OR sh.method IS NULL THEN sh.amount
+           ELSE 0
          END), 0) AS cash,
-         COALESCE(SUM(CASE 
-           WHEN s.payment_method IN ('UPI', 'ONLINE') OR sh.method IN ('UPI', 'ONLINE', 'CARD') THEN sh.amount 
-           ELSE 0 
-         END), 0) AS upi,
+         COALESCE(SUM(CASE
+           WHEN sh.method IN ('UPI', 'BANK_TRANSFER') THEN sh.amount
+           ELSE 0
+         END), 0) AS bank,
+         COALESCE(SUM(CASE
+           WHEN sh.method IN ('ONLINE', 'CARD') THEN sh.amount
+           ELSE 0
+         END), 0) AS online,
          COUNT(*) AS cnt
        FROM settlement_history sh
-       LEFT JOIN sales s ON s.id = sh.sale_id
        WHERE sh.status = 'SETTLED' AND sh.agency_id = ? ${drvC.sql}`,
       [agency_id, ...drvC.params],
+    ),
+    // All ONLINE sales appear in the Online column
+    db.query(
+      `SELECT
+         COALESCE(SUM(s.total_amount), 0) AS online,
+         COUNT(*) AS cnt
+       FROM sales s
+       WHERE s.payment_method = 'ONLINE'
+         AND s.status = 'DELIVERED'
+         AND s.agency_id = ? ${onlC.sql}`,
+      [agency_id, ...onlC.params],
     ),
     db.query(
       `SELECT
@@ -596,6 +620,33 @@ const getCashLedger = async (connection, makeDateCond, agency_id) => {
        WHERE t.status = 'APPROVED' AND t.agency_id = ? ${tvC.sql}`,
       [agency_id, ...tvC.params],
     ),
+    db.query(
+      `SELECT COALESCE(SUM(CASE WHEN pl.settlement_mode = 'CASH' THEN pl.invoice_amount ELSE 0 END), 0) AS cash,
+              COALESCE(SUM(CASE WHEN pl.settlement_mode = 'BANK' THEN pl.invoice_amount ELSE 0 END), 0) AS bank,
+              COALESCE(SUM(pl.invoice_amount), 0) AS total,
+              COUNT(*) AS cnt
+       FROM purchase_loads pl
+       WHERE pl.agency_id = ? AND pl.settlement_mode IN ('CASH', 'BANK') AND pl.invoice_amount IS NOT NULL ${plC.sql}`,
+      [agency_id, ...plC.params],
+    ).catch(() => [[{ cash: 0, bank: 0, total: 0, cnt: 0 }]]),
+    db.query(
+      `SELECT COALESCE(SUM(CASE WHEN op.settlement_mode = 'CASH' THEN op.total_amount ELSE 0 END), 0) AS cash,
+              COALESCE(SUM(CASE WHEN op.settlement_mode = 'BANK' THEN op.total_amount ELSE 0 END), 0) AS bank,
+              COALESCE(SUM(op.total_amount), 0) AS total,
+              COUNT(*) AS cnt
+       FROM office_purchases op
+       WHERE op.agency_id = ? AND op.settlement_mode IN ('CASH', 'BANK') ${opC.sql}`,
+      [agency_id, ...opC.params],
+    ).catch(() => [[{ cash: 0, bank: 0, total: 0, cnt: 0 }]]),
+    db.query(
+      `SELECT COALESCE(SUM(CASE WHEN pcp.payment_mode = 'CASH' THEN pcp.amount ELSE 0 END), 0) AS cash,
+              COALESCE(SUM(CASE WHEN pcp.payment_mode = 'BANK' THEN pcp.amount ELSE 0 END), 0) AS bank,
+              COALESCE(SUM(pcp.amount), 0) AS total,
+              COUNT(*) AS cnt
+       FROM purchase_credit_payments pcp
+       WHERE pcp.agency_id = ? ${pcpC.sql}`,
+      [agency_id, ...pcpC.params],
+    ).catch(() => [[{ cash: 0, bank: 0, total: 0, cnt: 0 }]]),
   ]);
 
   const cashIn = {
@@ -607,16 +658,23 @@ const getCashLedger = async (connection, makeDateCond, agency_id) => {
       num(cn[0]?.cash) +
       num(cr[0]?.cash),
     online:
-      num(drv[0]?.upi) +
+      num(drv[0]?.online) +
+      num(onl[0]?.online) +
       num(off[0]?.upi) +
       num(pr[0]?.upi) +
       num(nc[0]?.upi) +
       num(cn[0]?.upi) +
       num(cr[0]?.upi),
     bank:
-      num(off[0]?.bank) + num(pr[0]?.bank) + num(nc[0]?.bank) + num(cn[0]?.bank) + num(cr[0]?.bank),
+      num(drv[0]?.bank) +
+      num(off[0]?.bank) +
+      num(pr[0]?.bank) +
+      num(nc[0]?.bank) +
+      num(cn[0]?.bank) +
+      num(cr[0]?.bank),
     count:
       num(drv[0]?.cnt) +
+      num(onl[0]?.cnt) +
       num(off[0]?.cnt) +
       num(pr[0]?.cnt) +
       num(nc[0]?.cnt) +
@@ -626,13 +684,16 @@ const getCashLedger = async (connection, makeDateCond, agency_id) => {
   cashIn.total = cashIn.cash + cashIn.online + cashIn.bank;
 
   const office = oe[0] || { total: 0, cash: 0, upi: 0, bank: 0, cnt: 0 };
+  const drvPur = pl[0] || { total: 0, cash: 0, bank: 0, cnt: 0 };
+  const offPur = op[0] || { total: 0, cash: 0, bank: 0, cnt: 0 };
+  const purCred = pcp[0] || { total: 0, cash: 0, bank: 0, cnt: 0 };
 
   const cashOut = {
-    cash: num(exp[0]?.cash) + num(office.cash) + num(tv[0]?.cash),
+    cash: num(exp[0]?.cash) + num(office.cash) + num(tv[0]?.cash) + num(drvPur.cash) + num(offPur.cash) + num(purCred.cash),
     online: num(exp[0]?.upi) + num(office.upi) + num(tv[0]?.upi),
-    bank: num(exp[0]?.bank) + num(office.bank) + num(tv[0]?.bank),
-    total: num(exp[0]?.total) + num(office.total) + num(tv[0]?.total),
-    count: num(exp[0]?.cnt) + num(office.cnt) + num(tv[0]?.cnt),
+    bank: num(exp[0]?.bank) + num(office.bank) + num(tv[0]?.bank) + num(drvPur.bank) + num(offPur.bank) + num(purCred.bank),
+    total: num(exp[0]?.total) + num(office.total) + num(tv[0]?.total) + num(drvPur.total) + num(offPur.total) + num(purCred.total),
+    count: num(exp[0]?.cnt) + num(office.cnt) + num(tv[0]?.cnt) + num(drvPur.cnt) + num(offPur.cnt) + num(purCred.cnt),
   };
 
   return { cashIn, cashOut };
@@ -1295,11 +1356,11 @@ export const getCashierDriverCollections = async (req, res) => {
         -- total collected = ALL statuses (ASSIGNED + PENDING + SETTLED)
         COALESCE(SUM(sh.amount), 0) AS totalCollected,
         COALESCE(SUM(CASE WHEN sh.status = 'ASSIGNED' THEN sh.amount ELSE 0 END), 0) AS totalAssigned,
-        COALESCE(SUM(CASE WHEN (s.payment_method = 'CASH' OR (s.payment_method IS NULL AND sh.method = 'CASH')) AND sh.status = 'PENDING' THEN sh.amount ELSE 0 END), 0) AS cashPending,
-        COALESCE(SUM(CASE WHEN (s.payment_method IN ('UPI', 'ONLINE') OR sh.method IN ('UPI', 'ONLINE')) AND sh.status = 'PENDING' THEN sh.amount ELSE 0 END), 0) AS upiPending,
+        COALESCE(SUM(CASE WHEN sh.method = 'CASH' AND sh.status = 'PENDING' THEN sh.amount ELSE 0 END), 0) AS cashPending,
+        COALESCE(SUM(CASE WHEN sh.method IN ('UPI', 'ONLINE', 'BANK_TRANSFER') AND sh.status = 'PENDING' THEN sh.amount ELSE 0 END), 0) AS upiPending,
         COALESCE(SUM(CASE WHEN sh.status = 'PENDING' THEN sh.amount ELSE 0 END), 0) AS totalPending,
-        COALESCE(SUM(CASE WHEN (s.payment_method = 'CASH' OR (s.payment_method IS NULL AND sh.method = 'CASH')) AND sh.status = 'SETTLED' THEN sh.amount ELSE 0 END), 0) AS cashSettled,
-        COALESCE(SUM(CASE WHEN (s.payment_method IN ('UPI', 'ONLINE') OR sh.method IN ('UPI', 'ONLINE')) AND sh.status = 'SETTLED' THEN sh.amount ELSE 0 END), 0) AS upiSettled,
+        COALESCE(SUM(CASE WHEN sh.method = 'CASH' AND sh.status = 'SETTLED' THEN sh.amount ELSE 0 END), 0) AS cashSettled,
+        COALESCE(SUM(CASE WHEN sh.method IN ('UPI', 'ONLINE', 'BANK_TRANSFER') AND sh.status = 'SETTLED' THEN sh.amount ELSE 0 END), 0) AS upiSettled,
         COALESCE(SUM(CASE WHEN sh.status = 'SETTLED' THEN sh.amount ELSE 0 END), 0) AS totalSettled,
         COALESCE(SUM(CASE WHEN sh.status = 'ASSIGNED' THEN 1 ELSE 0 END), 0) AS assignedCount,
         COALESCE(SUM(CASE WHEN sh.status = 'PENDING' THEN 1 ELSE 0 END), 0) AS pendingCount,
@@ -3518,8 +3579,24 @@ export const recordOfficeExpense = async (req, res) => {
       payment_method: rawPaymentMethod,
       transaction_id: rawTransactionId,
       payment_reference: rawPaymentReference,
+      vehicle_number: rawVehicleNumber,
+      vehicleNumber: rawVehicleNumberCamel,
+      expense_type: rawExpenseType,
+      expenseType: rawExpenseTypeCamel,
+      voucher_number: rawVoucherNumber,
+      voucherNumber: rawVoucherNumberCamel,
+      receipt_name: rawReceiptName,
+      receiptName: rawReceiptNameCamel,
+      expense_date: rawExpenseDate,
+      expenseDate: rawExpenseDateCamel,
     } = req.body;
     const billUrl = resolvePublicMediaUrl(rawBillUrl);
+    const vehicleNumber = String(rawVehicleNumber || rawVehicleNumberCamel || "").trim() || null;
+    const expenseType = String(rawExpenseType || rawExpenseTypeCamel || "").trim() || null;
+    const voucherNumber = String(rawVoucherNumber || rawVoucherNumberCamel || "").trim() || null;
+    const receiptName = String(rawReceiptName || rawReceiptNameCamel || "").trim() || null;
+    const rawDateCandidate = String(rawExpenseDate || rawExpenseDateCamel || "").trim();
+    const expenseDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDateCandidate) ? rawDateCandidate : null;
     const rawAdminId = req.user?.id;
 
     if (!rawAdminId && !req.user?.agency_id) {
@@ -3610,10 +3687,37 @@ export const recordOfficeExpense = async (req, res) => {
     // Ensure the payment columns exist so mode + reference can be persisted.
     await ensureOfficeExpensePaymentColumns(connection);
 
-    const extraCols = `${hasBillUrl ? ", bill_url" : ""}, payment_mode, payment_reference, agency_id`;
-    const extraPlaceholder = `${hasBillUrl ? ", ?" : ""}, ?, ?, ?`;
+    const [extraColRows] = await connection.query(
+      `SHOW COLUMNS FROM office_expenses WHERE Field IN ('vehicle_number','expense_type','voucher_number','receipt_name','expense_date')`,
+    );
+    const extraColSet = new Set(extraColRows.map((c) => c.Field));
+    const optionalCols = [];
+    const optionalVals = [];
+    if (extraColSet.has("vehicle_number")) {
+      optionalCols.push("vehicle_number");
+      optionalVals.push(vehicleNumber);
+    }
+    if (extraColSet.has("expense_type")) {
+      optionalCols.push("expense_type");
+      optionalVals.push(expenseType);
+    }
+    if (extraColSet.has("voucher_number")) {
+      optionalCols.push("voucher_number");
+      optionalVals.push(voucherNumber);
+    }
+    if (extraColSet.has("receipt_name")) {
+      optionalCols.push("receipt_name");
+      optionalVals.push(receiptName);
+    }
+    if (extraColSet.has("expense_date")) {
+      optionalCols.push("expense_date");
+      optionalVals.push(expenseDate);
+    }
+
+    const extraCols = `${hasBillUrl ? ", bill_url" : ""}, payment_mode, payment_reference, agency_id${optionalCols.length ? `, ${optionalCols.join(", ")}` : ""}`;
+    const extraPlaceholder = `${hasBillUrl ? ", ?" : ""}, ?, ?, ?${optionalCols.length ? `, ${optionalCols.map(() => "?").join(", ")}` : ""}`;
     const billParams = hasBillUrl ? [billUrl || null] : [];
-    const paymentParams = [paymentMode, paymentReference || null, req.user.agency_id];
+    const paymentParams = [paymentMode, paymentReference || null, req.user.agency_id, ...optionalVals];
 
     const executeInsert = async (withStatus, effectiveAdminId) => {
       const currentBaseParams = [effectiveAdminId, category, numericAmount, description || null];
@@ -3687,6 +3791,29 @@ export const getTodayOfficeExpenses = async (req, res) => {
   const connection = await db.getConnection();
 
   try {
+    const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+    let startDate = DATE_ONLY.test(String(req.query.startDate || ""))
+      ? String(req.query.startDate)
+      : null;
+    let endDate = DATE_ONLY.test(String(req.query.endDate || ""))
+      ? String(req.query.endDate)
+      : null;
+    if (startDate && !endDate) endDate = startDate;
+    if (endDate && !startDate) startDate = endDate;
+    if (startDate && endDate && startDate > endDate) {
+      const tmp = startDate;
+      startDate = endDate;
+      endDate = tmp;
+    }
+
+    const dateFilter = startDate && endDate
+      ? "DATE(COALESCE(o.expense_date, o.created_at)) BETWEEN ? AND ?"
+      : "DATE(COALESCE(o.expense_date, o.created_at)) = CURDATE()";
+    const fallbackDateFilter = startDate && endDate
+      ? "DATE(o.created_at) BETWEEN ? AND ?"
+      : "DATE(o.created_at) = CURDATE()";
+    const dateParams = startDate && endDate ? [startDate, endDate] : [];
+
     let rows;
 
     try {
@@ -3699,15 +3826,20 @@ export const getTodayOfficeExpenses = async (req, res) => {
           o.amount,
           o.payment_mode,
           o.payment_reference,
-          DATE_FORMAT(o.created_at, '%Y-%m-%d') AS date,
+          o.bill_url,
+          o.vehicle_number,
+          o.expense_type,
+          o.voucher_number,
+          o.receipt_name,
+          DATE_FORMAT(COALESCE(o.expense_date, o.created_at), '%Y-%m-%d') AS date,
           COALESCE(u.name, 'Unknown') AS createdBy,
-          COALESCE(o.status, 'PENDING') AS status
+          COALESCE(o.status, 'APPROVED') AS status
         FROM office_expenses o
         LEFT JOIN users u ON u.id = o.admin_id
-        WHERE DATE(o.created_at) = CURDATE() AND o.agency_id = ?
-        ORDER BY o.created_at DESC
+        WHERE ${dateFilter} AND o.agency_id = ?
+        ORDER BY COALESCE(o.expense_date, DATE(o.created_at)) DESC, o.created_at DESC
         `,
-        [req.user.agency_id]
+        [...dateParams, req.user.agency_id]
       );
     } catch (queryError) {
       if (queryError?.code !== "ER_BAD_FIELD_ERROR") {
@@ -3725,10 +3857,10 @@ export const getTodayOfficeExpenses = async (req, res) => {
           COALESCE(u.name, 'Unknown') AS createdBy
         FROM office_expenses o
         LEFT JOIN users u ON u.id = o.admin_id
-        WHERE DATE(o.created_at) = CURDATE() AND o.agency_id = ?
+        WHERE ${fallbackDateFilter} AND o.agency_id = ?
         ORDER BY o.created_at DESC
         `,
-        [req.user.agency_id]
+        [...dateParams, req.user.agency_id]
       );
     }
 
@@ -3736,14 +3868,20 @@ export const getTodayOfficeExpenses = async (req, res) => {
       success: true,
       data: rows.map((r) => ({
         id: `OE-${String(r.id).padStart(3, "0")}`,
+        rawId: r.id,
         category: r.category,
         description: r.description,
         amount: Number(r.amount || 0),
-        paymentMode: r.payment_mode || null,
+        paymentMode: r.payment_mode || "CASH",
         paymentReference: r.payment_reference || null,
+        billUrl: r.bill_url ? resolvePublicMediaUrl(r.bill_url) : null,
+        vehicleNumber: r.vehicle_number || null,
+        expenseType: r.expense_type || null,
+        voucherNumber: r.voucher_number || null,
+        receiptName: r.receipt_name || null,
         date: r.date,
         by: r.createdBy,
-        status: r.status || "PENDING",
+        status: r.status || "APPROVED",
       })),
     });
   } catch (error) {
@@ -3789,7 +3927,7 @@ export const getCashOutExpenseRequests = async (req, res) => {
       INNER JOIN users u ON u.id = e.created_by
       WHERE u.role = 'PURCHASE_MANAGER' AND e.agency_id = ?
       `,
-      [req.user.agency_id, ...queryParams],
+      [req.user.agency_id],
     );
 
     const [rows] = await connection.query(
@@ -4607,9 +4745,9 @@ export const getCashFlowEntriesByDate = async (req, res) => {
         'Driver Collection' as category,
         sh.id as reference_id,
         sh.amount,
-        CASE 
-          WHEN s.payment_method IN ('UPI', 'ONLINE') THEN s.payment_method
-          WHEN sh.method IN ('UPI', 'ONLINE', 'CARD') THEN sh.method
+        CASE
+          WHEN sh.method IN ('UPI', 'BANK_TRANSFER') THEN 'BANK_TRANSFER'
+          WHEN sh.method IN ('ONLINE', 'CARD') THEN 'ONLINE'
           ELSE 'CASH'
         END as payment_mode,
         'IN' as direction,
@@ -4622,6 +4760,27 @@ export const getCashFlowEntriesByDate = async (req, res) => {
       LEFT JOIN drivers d ON d.id = sh.driver_id
       LEFT JOIN users u ON u.id = d.user_id
       WHERE sh.status = 'SETTLED' AND DATE(COALESCE(sh.settled_at, sh.created_at)) = ? AND sh.agency_id = ?
+
+      UNION ALL
+
+      SELECT
+        'ONLINE_SALE' as type,
+        'Online Sale (IOC)' as expense_name,
+        'Online Sale' as category,
+        s.id as reference_id,
+        s.total_amount as amount,
+        'ONLINE' as payment_mode,
+        'IN' as direction,
+        COALESCE(s.delivered_at, s.created_at) as timestamp,
+        COALESCE(CONCAT('Booking ', s.booking_number), 'IOC Online Sale') as description,
+        COALESCE(cu.name, 'Customer') as payee,
+        COALESCE(cu.name, 'Customer') as source
+      FROM sales s
+      LEFT JOIN users cu ON cu.id = s.customer_id
+      WHERE s.payment_method = 'ONLINE'
+        AND s.status = 'DELIVERED'
+        AND DATE(COALESCE(s.delivered_at, s.created_at)) = ?
+        AND s.agency_id = ?
 
       UNION ALL
 
@@ -4771,6 +4930,7 @@ export const getCashFlowEntriesByDate = async (req, res) => {
     `;
 
     const params = [
+      date, req.user.agency_id,
       date, req.user.agency_id,
       date, req.user.agency_id,
       date, req.user.agency_id,
@@ -5128,7 +5288,13 @@ export const getCashierCreditSalePaymentHistory = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      data: payments,
+      data: payments.map((p) => ({
+        ...p,
+        paymentDate: p.payment_date || p.created_at_formatted || null,
+        paymentMethod: p.payment_method || "CASH",
+        recordedBy: p.recorded_by || "Cashier",
+        createdAtFormatted: p.created_at_formatted || null,
+      })),
     });
   } catch (error) {
     console.error("getCashierCreditSalePaymentHistory error:", error);
@@ -5139,5 +5305,28 @@ export const getCashierCreditSalePaymentHistory = async (req, res) => {
     });
   } finally {
     connection.release();
+  }
+};
+
+
+export const deleteOfficeExpense = async (req, res) => {
+  try {
+    const agencyId = Number(req.user?.agency_id || 1);
+    const rawId = String(req.params.id || "").replace(/^OE-/i, "");
+    const numericId = Number(rawId);
+    if (!numericId) {
+      return res.status(400).json({ success: false, message: "Valid office expense id required" });
+    }
+    const [result] = await db.query(
+      `DELETE FROM office_expenses WHERE id = ? AND agency_id = ?`,
+      [numericId, agencyId]
+    );
+    if (!result.affectedRows) {
+      return res.status(404).json({ success: false, message: "Office expense not found" });
+    }
+    return res.status(200).json({ success: true, message: "Office expense deleted" });
+  } catch (error) {
+    console.error("deleteOfficeExpense error:", error);
+    return res.status(500).json({ success: false, message: "Failed to delete office expense" });
   }
 };

@@ -1581,17 +1581,18 @@ export const getOwnerStockInventoryReport = async (req, res) => {
         p.id,
         p.name,
         p.type,
+        c.name AS category_name,
         COALESCE(SUM(COALESCE(s.quantity, 0)), 0) AS physical_stock,
         COALESCE(SUM(COALESCE(s.system_quantity, 0)), 0) AS system_stock,
         COALESCE(SUM(COALESCE(s.empty_quantity, 0)), 0) AS empty_physical_stock,
         COALESCE(SUM(COALESCE(s.system_empty_quantity, 0)), 0) AS empty_system_stock,
         COALESCE(SUM(COALESCE(s.defective_quantity, 0)), 0) AS defective_quantity
       FROM products p
+      LEFT JOIN categories c ON c.id = p.category_id
       LEFT JOIN stock s ON s.product_id = p.id AND s.agency_id = ?
-      WHERE p.type IN ('DOMESTIC', 'COMMERCIAL')
-        AND ${getAgencyProductSqlFilter("p")}
-      GROUP BY p.id, p.name, p.type
-      ORDER BY p.type DESC, p.name ASC
+      WHERE ${getAgencyProductSqlFilter("p")}
+      GROUP BY p.id, p.name, p.type, c.name
+      ORDER BY COALESCE(NULLIF(TRIM(c.name), ''), p.type) ASC, p.name ASC
       `,
       [agencyId, ...getAgencyProductFilterParams(agencyId)]
     );
@@ -1649,7 +1650,9 @@ export const getOwnerStockInventoryReport = async (req, res) => {
       const difference = currentPhysical - currentSystem;
 
       return {
-        category: p.type === "COMMERCIAL" ? "Commercial" : "Domestic",
+        category:
+          String(p.category_name || "").trim() ||
+          (p.type === "COMMERCIAL" ? "Commercial" : "Domestic"),
         itemName: p.name,
         opening: openingStock,
         purchase: periodPurchases,
@@ -2211,6 +2214,80 @@ export const getOwnerCashFlowReport = async (req, res) => {
     return res.status(500).json({ success: false, message: "Failed to generate cash flow report", error: error.message });
   } finally {
     connection.release();
+  }
+};
+
+/**
+ * Req 6.5: Defective Cylinders Report for Owner Dashboard
+ */
+export const getOwnerDefectiveCylindersReport = async (req, res) => {
+  try {
+    const agencyId = Number(req.user?.agency_id || 1);
+    const { start, end, startDate, endDate, label } = parseReportDateRange(req);
+
+    const [rows] = await db.query(
+      `
+      SELECT
+        dcd.id,
+        dcd.stock_transaction_id,
+        dcd.reference_id,
+        COALESCE(dcd.assigned_date, DATE(st.created_at), DATE(dcd.created_at)) AS assigned_date,
+        COALESCE(cu.name, '-') AS consumer_name,
+        COALESCE(NULLIF(TRIM(cu.consumer_id), ''), NULLIF(TRIM(cu.consumer_number), ''), '-') AS consumer_id,
+        COALESCE(du.name, '-') AS assigned_to,
+        COALESCE(dcd.damage_type, '-') AS leakage_type,
+        COALESCE(dcd.serial_number, '-') AS serial_number,
+        dcd.net_weight,
+        COALESCE(p.name, '-') AS product_name,
+        COALESCE(dcd.notes, '') AS notes,
+        COALESCE(st.quantity, 1) AS quantity,
+        CASE WHEN st.isApproved = 1 THEN 'Accepted' WHEN st.isApproved = 2 THEN 'Rejected' ELSE 'Recorded' END AS status
+      FROM defective_cylinder_details dcd
+      LEFT JOIN stock_transactions st ON st.id = dcd.stock_transaction_id
+      LEFT JOIN users cu ON cu.id = dcd.customer_id
+      LEFT JOIN drivers d ON d.id = COALESCE(dcd.driver_id, st.driver_id)
+      LEFT JOIN users du ON du.id = d.user_id
+      LEFT JOIN products p ON p.id = COALESCE(dcd.product_id, st.product_id)
+      WHERE dcd.agency_id = ?
+        AND COALESCE(dcd.created_at, st.created_at) BETWEEN ? AND ?
+      ORDER BY dcd.created_at DESC, dcd.id DESC
+      `,
+      [agencyId, start, end]
+    );
+
+    return res.status(200).json({
+      success: true,
+      filter: { label, startDate, endDate },
+      data: {
+        summary: {
+          totalRecords: rows.length,
+        },
+        rows: rows.map((r) => ({
+          idNumber: r.reference_id ? `DEF-${r.reference_id}` : `DEF-${r.id}`,
+          detailId: Number(r.id),
+          assignedDate: r.assigned_date
+            ? (r.assigned_date instanceof Date ? r.assigned_date.toISOString().slice(0, 10) : String(r.assigned_date).slice(0, 10))
+            : "-",
+          consumerName: r.consumer_name,
+          consumerId: r.consumer_id,
+          assignedTo: r.assigned_to,
+          leakageType: r.leakage_type,
+          serialNumber: r.serial_number,
+          netWeight: r.net_weight !== null && r.net_weight !== undefined ? Number(r.net_weight) : null,
+          productName: r.product_name,
+          quantity: Number(r.quantity || 1),
+          status: r.status,
+          notes: r.notes,
+        })),
+      },
+    });
+  } catch (error) {
+    console.error("getOwnerDefectiveCylindersReport error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to generate defective cylinders report",
+      error: error.message,
+    });
   }
 };
 

@@ -4,6 +4,7 @@ import {
   ensureAgencyOwnedProductId,
   getAgencyProductFilterParams,
   getAgencyProductSqlFilter,
+  getGodownVisibleProductFilter,
   isProductSharedWithOtherAgencies,
   resolveOrCreateAgencyCategoryId,
   resolveOrCreateAgencyStockAreaId,
@@ -117,15 +118,16 @@ export const getStockDashboard = async (req, res) => {
 
     const effectiveSnapshotStart = spansPreOperational ? operationalStartDate : startDate;
     const isLiveRange = !endDate || endDate >= today;
+    const godownOnlyExpr = getGodownVisibleProductFilter("p", "c");
     const summaryQuery = isLiveRange
       ? `
       SELECT
-        COALESCE(SUM(CASE WHEN p.type = 'DOMESTIC' THEN COALESCE(stk_live.qty, 0) ELSE 0 END), 0) AS domestic,
-        COALESCE(SUM(CASE WHEN p.type = 'COMMERCIAL' THEN COALESCE(stk_live.qty, 0) ELSE 0 END), 0) AS commercial,
-        COALESCE(SUM(CASE WHEN LOWER(CONCAT_WS(' ', p.name, c.name)) LIKE '%5kg%' THEN COALESCE(stk_live.qty, 0) ELSE 0 END), 0) AS fiveKg,
-        COALESCE(SUM(CASE WHEN p.type = 'DOMESTIC' THEN COALESCE(stk_live.empty_qty, 0) ELSE 0 END), 0) AS emptyDomestic,
-        COALESCE(SUM(CASE WHEN p.type = 'COMMERCIAL' THEN COALESCE(stk_live.empty_qty, 0) ELSE 0 END), 0) AS emptyCommercial,
-        COALESCE(SUM(COALESCE(stk_live.defective_qty, 0)), 0) AS defective
+        COALESCE(SUM(CASE WHEN p.type = 'DOMESTIC' AND ${godownOnlyExpr} THEN COALESCE(stk_live.qty, 0) ELSE 0 END), 0) AS domestic,
+        COALESCE(SUM(CASE WHEN p.type = 'COMMERCIAL' AND ${godownOnlyExpr} THEN COALESCE(stk_live.qty, 0) ELSE 0 END), 0) AS commercial,
+        COALESCE(SUM(CASE WHEN LOWER(CONCAT_WS(' ', p.name, c.name)) LIKE '%5kg%' AND ${godownOnlyExpr} THEN COALESCE(stk_live.qty, 0) ELSE 0 END), 0) AS fiveKg,
+        COALESCE(SUM(CASE WHEN p.type = 'DOMESTIC' AND ${godownOnlyExpr} THEN COALESCE(stk_live.empty_qty, 0) ELSE 0 END), 0) AS emptyDomestic,
+        COALESCE(SUM(CASE WHEN p.type = 'COMMERCIAL' AND ${godownOnlyExpr} THEN COALESCE(stk_live.empty_qty, 0) ELSE 0 END), 0) AS emptyCommercial,
+        COALESCE(SUM(CASE WHEN ${godownOnlyExpr} THEN COALESCE(stk_live.defective_qty, 0) ELSE 0 END), 0) AS defective
       FROM products p
       LEFT JOIN categories c ON c.id = p.category_id
       LEFT JOIN (
@@ -144,12 +146,12 @@ export const getStockDashboard = async (req, res) => {
       `
       : `
       SELECT
-        COALESCE(SUM(CASE WHEN p.type = 'DOMESTIC' THEN COALESCE(stk.closing_stock, 0) ELSE 0 END), 0) AS domestic,
-        COALESCE(SUM(CASE WHEN p.type = 'COMMERCIAL' THEN COALESCE(stk.closing_stock, 0) ELSE 0 END), 0) AS commercial,
-        COALESCE(SUM(CASE WHEN LOWER(CONCAT_WS(' ', p.name, c.name)) LIKE '%5kg%' THEN COALESCE(stk.closing_stock, 0) ELSE 0 END), 0) AS fiveKg,
-        COALESCE(SUM(CASE WHEN p.type = 'DOMESTIC' THEN COALESCE(stk.empty_closing, 0) ELSE 0 END), 0) AS emptyDomestic,
-        COALESCE(SUM(CASE WHEN p.type = 'COMMERCIAL' THEN COALESCE(stk.empty_closing, 0) ELSE 0 END), 0) AS emptyCommercial,
-        COALESCE(SUM(COALESCE(stk.defective_qty, 0)), 0) AS defective
+        COALESCE(SUM(CASE WHEN p.type = 'DOMESTIC' AND ${godownOnlyExpr} THEN COALESCE(stk.closing_stock, 0) ELSE 0 END), 0) AS domestic,
+        COALESCE(SUM(CASE WHEN p.type = 'COMMERCIAL' AND ${godownOnlyExpr} THEN COALESCE(stk.closing_stock, 0) ELSE 0 END), 0) AS commercial,
+        COALESCE(SUM(CASE WHEN LOWER(CONCAT_WS(' ', p.name, c.name)) LIKE '%5kg%' AND ${godownOnlyExpr} THEN COALESCE(stk.closing_stock, 0) ELSE 0 END), 0) AS fiveKg,
+        COALESCE(SUM(CASE WHEN p.type = 'DOMESTIC' AND ${godownOnlyExpr} THEN COALESCE(stk.empty_closing, 0) ELSE 0 END), 0) AS emptyDomestic,
+        COALESCE(SUM(CASE WHEN p.type = 'COMMERCIAL' AND ${godownOnlyExpr} THEN COALESCE(stk.empty_closing, 0) ELSE 0 END), 0) AS emptyCommercial,
+        COALESCE(SUM(CASE WHEN ${godownOnlyExpr} THEN COALESCE(stk.defective_qty, 0) ELSE 0 END), 0) AS defective
       FROM products p
       LEFT JOIN categories c ON c.id = p.category_id
       LEFT JOIN (
@@ -209,7 +211,16 @@ export const getStockDashboard = async (req, res) => {
         p.price AS product_price,
         c.id AS category_id,
         c.name AS category_name,
-        CONCAT(p.name, ' - ', CASE WHEN p.type = 'DOMESTIC' THEN 'Domestic' ELSE 'Commercial' END) AS category,
+        COALESCE(c.is_office_only, 0) AS category_is_office_only,
+        COALESCE(p.is_office_only, 0) AS product_is_office_only,
+        CONCAT(
+          p.name,
+          ' - ',
+          COALESCE(
+            NULLIF(TRIM(c.name), ''),
+            CASE WHEN p.type = 'DOMESTIC' THEN 'Domestic' ELSE 'Commercial' END
+          )
+        ) AS category,
 
         COALESCE(stk.opening, 0) AS opening,
         COALESCE(stk.system_opening, 0) AS system_opening,
@@ -646,6 +657,10 @@ export const getStockDashboard = async (req, res) => {
           product_price: row.product_price == null ? null : Number(row.product_price),
           category_id: row.category_id || null,
           category_name: row.category_name || "",
+          is_office_only:
+            Number(row.category_is_office_only || 0) === 1 ||
+            Number(row.product_is_office_only || 0) === 1 ||
+            ["NFRA", "NFR"].includes(String(row.category_name || "").trim().toUpperCase()),
           category: row.category,
           opening: 0,
           system_opening: 0,
@@ -736,6 +751,10 @@ export const getStockDashboard = async (req, res) => {
           product_price: row.product_price == null ? null : Number(row.product_price),
           category_id: row.category_id || null,
           category_name: row.category_name || "",
+          is_office_only:
+            Number(row.category_is_office_only || 0) === 1 ||
+            Number(row.product_is_office_only || 0) === 1 ||
+            ["NFRA", "NFR"].includes(String(row.category_name || "").trim().toUpperCase()),
           category: row.category,
           opening,
           system_opening: systemOpening,
@@ -1012,14 +1031,25 @@ export const createOwnerStockCategoryWithItem = async (req, res) => {
       agencyId,
       categoryName
     );
+    const isOfficeOnly =
+      Boolean(req.body.isOfficeOnly || req.body.is_office_only) ||
+      ["NFRA", "NFR"].includes(categoryName.trim().toUpperCase())
+        ? 1
+        : 0;
+    if (isOfficeOnly) {
+      await connection.query(
+        `UPDATE categories SET is_office_only = 1 WHERE id = ?`,
+        [categoryId]
+      );
+    }
     const [[savedCategory]] = await connection.query(
-      `SELECT id, name FROM categories WHERE id = ? LIMIT 1`,
+      `SELECT id, name, is_office_only FROM categories WHERE id = ? LIMIT 1`,
       [categoryId]
     );
 
     const [[existingItem]] = await connection.query(
       `
-      SELECT id, name, type, price, category_id AS categoryId
+      SELECT id, name, type, price, category_id AS categoryId, is_office_only
       FROM products
       WHERE agency_id = ? AND category_id = ? AND LOWER(name) = LOWER(?)
       LIMIT 1
@@ -1033,8 +1063,8 @@ export const createOwnerStockCategoryWithItem = async (req, res) => {
     } else {
       const type = inferProductType(categoryName, itemName);
       const [itemInsert] = await connection.query(
-        `INSERT INTO products (agency_id, name, type, category_id, price) VALUES (?, ?, ?, ?, NULL)`,
-        [agencyId, itemName, type, categoryId]
+        `INSERT INTO products (agency_id, name, type, category_id, price, is_office_only) VALUES (?, ?, ?, ?, NULL, ?)`,
+        [agencyId, itemName, type, categoryId, isOfficeOnly]
       );
       item = {
         id: itemInsert.insertId,
@@ -1042,6 +1072,7 @@ export const createOwnerStockCategoryWithItem = async (req, res) => {
         type,
         price: null,
         categoryId,
+        isOfficeOnly: Boolean(isOfficeOnly),
       };
     }
 
@@ -1138,9 +1169,14 @@ export const createOwnerStockItem = async (req, res) => {
     }
 
     const type = inferProductType(category.name, itemName);
+    const isOfficeOnly =
+      Boolean(req.body.isOfficeOnly || req.body.is_office_only) ||
+      ["NFRA", "NFR"].includes(String(category.name || "").trim().toUpperCase())
+        ? 1
+        : 0;
     const [insertResult] = await connection.query(
-      `INSERT INTO products (agency_id, name, type, category_id, price) VALUES (?, ?, ?, ?, NULL)`,
-      [agencyId, itemName, type, targetCategoryId]
+      `INSERT INTO products (agency_id, name, type, category_id, price, is_office_only) VALUES (?, ?, ?, ?, NULL, ?)`,
+      [agencyId, itemName, type, targetCategoryId, isOfficeOnly]
     );
 
     return res.status(201).json({
@@ -1385,6 +1421,33 @@ export const upsertOwnerStockEntry = async (req, res) => {
           snap.id,
         ]
       );
+    } else {
+      const updatedOpening = Math.floor(quantity);
+      const updatedSystemOpening = Math.floor(systemQuantity);
+      await connection.query(
+        `
+        INSERT INTO daily_stock_snapshots (
+          agency_id, stock_area_id, product_id, snapshot_date,
+          opening_stock, purchase_qty, sales_qty, system_sales_qty,
+          closing_stock, system_opening, system_closing,
+          empty_opening, empty_closing, system_empty_opening, system_empty_closing,
+          is_finalized
+        ) VALUES (?, ?, ?, CURDATE(), ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, ?, 0)
+        `,
+        [
+          agencyId,
+          stockAreaId,
+          targetItemId,
+          updatedOpening,
+          updatedOpening,
+          updatedSystemOpening,
+          updatedSystemOpening,
+          targetEmptyQuantity,
+          targetEmptyQuantity,
+          targetSystemEmptyQuantity,
+          targetSystemEmptyQuantity,
+        ]
+      );
     }
 
     await connection.commit();
@@ -1613,6 +1676,8 @@ export const updateOwnerStockProduct = async (req, res) => {
       emptyStock,
       systemEmptyStock,
       systemEmptyQuantity,
+      isOfficeOnly,
+      is_office_only,
       stockAreaId: requestedStockAreaId,
     } = req.body;
 
@@ -1686,11 +1751,28 @@ export const updateOwnerStockProduct = async (req, res) => {
       ? String(type).toUpperCase()
       : ownedProduct.type;
     const updatedPrice = price !== undefined && price !== null && price !== "" ? Number(price) : ownedProduct.price;
+    const rawCatLabel = String(categoryName || "").trim().toUpperCase();
+    const resolvedIsOfficeOnly =
+      isOfficeOnly !== undefined || is_office_only !== undefined
+        ? (isOfficeOnly || is_office_only ? 1 : 0)
+        : ["NFRA", "NFR"].includes(rawCatLabel)
+          ? 1
+          : null;
 
-    await connection.query(
-      `UPDATE products SET name = ?, type = ?, price = ?, category_id = ? WHERE id = ?`,
-      [updatedName, updatedType, updatedPrice, categoryId, targetProductId]
-    );
+    if (resolvedIsOfficeOnly !== null) {
+      await connection.query(
+        `UPDATE products SET name = ?, type = ?, price = ?, category_id = ?, is_office_only = ? WHERE id = ?`,
+        [updatedName, updatedType, updatedPrice, categoryId, resolvedIsOfficeOnly, targetProductId]
+      );
+      if (categoryId && ["NFRA", "NFR"].includes(rawCatLabel)) {
+        await connection.query(`UPDATE categories SET is_office_only = 1 WHERE id = ?`, [categoryId]);
+      }
+    } else {
+      await connection.query(
+        `UPDATE products SET name = ?, type = ?, price = ?, category_id = ? WHERE id = ?`,
+        [updatedName, updatedType, updatedPrice, categoryId, targetProductId]
+      );
+    }
 
     const rawPhysicalEdit = physicalStock ?? closingStock;
     const hasStockUpdate =
@@ -1760,20 +1842,41 @@ export const updateOwnerStockProduct = async (req, res) => {
 
       // Update today's daily_stock_snapshots closing values to match live `stock`
       const [todaySnapshots] = await connection.query(
-        `SELECT id, opening_stock, system_opening, empty_opening, system_empty_opening FROM daily_stock_snapshots WHERE agency_id = ? AND stock_area_id = ? AND product_id = ? AND snapshot_date = CURDATE() FOR UPDATE`,
+        `SELECT id, opening_stock, purchase_qty, sales_qty, system_opening, system_sales_qty, empty_opening, system_empty_opening FROM daily_stock_snapshots WHERE agency_id = ? AND stock_area_id = ? AND product_id = ? AND snapshot_date = CURDATE() FOR UPDATE`,
         [agencyId, stockAreaId, targetProductId]
       );
 
       if (todaySnapshots.length) {
         const snap = todaySnapshots[0];
-        const updatedOpening = explicitPhysical === null && newOpening !== null
-          ? Math.floor(newOpening)
-          : Number(snap.opening_stock || 0);
-        const updatedSystemOpening = newSystem !== null
-          ? Number(snap.system_opening ?? Math.floor(newSystem))
-          : Number(snap.system_opening || 0);
-        const updatedEmptyOpening = Number(snap.empty_opening ?? targetEmptyQuantity);
-        const updatedSystemEmptyOpening = Number(snap.system_empty_opening ?? targetSystemEmptyQuantity);
+        const hasMovement =
+          Number(snap.purchase_qty || 0) > 0 ||
+          Number(snap.sales_qty || 0) > 0 ||
+          Number(snap.system_sales_qty || 0) > 0;
+        const isInitialOpeningZero =
+          Number(snap.opening_stock || 0) === 0 && !hasMovement;
+
+        // When setting quantity for the first time on a newly created stock item
+        // (no opening/purchase/sales yet), treat it as Opening Stock so it doesn't
+        // appear as Opening: 0, Closing: N.
+        const updatedOpening =
+          newOpening !== null && (explicitPhysical === null || isInitialOpeningZero)
+            ? Math.floor(newOpening)
+            : isInitialOpeningZero && explicitPhysical !== null
+              ? Math.floor(explicitPhysical)
+              : Number(snap.opening_stock || 0);
+        const updatedSystemOpening =
+          newSystem !== null &&
+          (Number(snap.system_opening || 0) === 0 && !hasMovement)
+            ? Math.floor(newSystem)
+            : Number(snap.system_opening || 0);
+        const updatedEmptyOpening =
+          newEmptyPhysical !== null && Number(snap.empty_opening || 0) === 0 && !hasMovement
+            ? Math.floor(newEmptyPhysical)
+            : Number(snap.empty_opening ?? targetEmptyQuantity);
+        const updatedSystemEmptyOpening =
+          newSystemEmpty !== null && Number(snap.system_empty_opening || 0) === 0 && !hasMovement
+            ? Math.floor(newSystemEmpty)
+            : Number(snap.system_empty_opening ?? targetSystemEmptyQuantity);
 
         await connection.query(
           `

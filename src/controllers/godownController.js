@@ -11,6 +11,7 @@ import {
 import {
   getAgencyProductFilterParams,
   getAgencyProductSqlFilter,
+  getGodownVisibleProductFilter,
 } from "../utils/agencyStockScope.js";
 import { resolvePublicMediaUrl } from "../utils/mediaUrl.js";
 
@@ -295,6 +296,7 @@ export const getGodownDashboardData = async (req, res) => {
       LEFT JOIN stock s ON s.product_id = p.id AND s.agency_id = ?
       LEFT JOIN categories c ON c.id = p.category_id
       WHERE ${getAgencyProductSqlFilter("p")}
+        AND ${getGodownVisibleProductFilter("p", "c")}
       GROUP BY p.id, p.name, p.type, c.name
     `, [req.user.agency_id, ...getAgencyProductFilterParams(req.user.agency_id)]);
 
@@ -571,8 +573,10 @@ export const getStockDetailByType = async (req, res) => {
         COALESCE(SUM(s.defective_quantity), 0) AS defective_quantity
       FROM products p
       LEFT JOIN stock s ON s.product_id = p.id AND s.agency_id = ?
+      LEFT JOIN categories c ON c.id = p.category_id
       WHERE p.type = ?
         AND ${getAgencyProductSqlFilter("p")}
+        AND ${getGodownVisibleProductFilter("p", "c")}
       GROUP BY p.id, p.name, p.type
       ORDER BY p.name ASC
       `,
@@ -1380,6 +1384,69 @@ export const approveStockInLoad = async (req, res) => {
       await syncPurchaseApprovalState(connection, loadId, agencyId);
     }
 
+    // Req 9: Persist optional SQC Register entries entered during purchase load approval
+    const rawSqcEntries = Array.isArray(req.body?.sqcEntries)
+      ? req.body.sqcEntries
+      : req.body?.sqc && typeof req.body.sqc === "object"
+        ? [req.body.sqc]
+        : [];
+    if (rawSqcEntries.length > 0) {
+      const loadMeta = isPurchaseLoad ? loadRows[0] : null;
+      const defaultDate = new Date().toISOString().slice(0, 10);
+      for (const entry of rawSqcEntries) {
+        const serialNumber = String(entry.serial_number || entry.serialNumber || "").trim() || null;
+        const grossWeight =
+          entry.gross_weight !== undefined && entry.gross_weight !== "" && entry.gross_weight !== null
+            ? Number(entry.gross_weight)
+            : entry.grossWeight !== undefined && entry.grossWeight !== "" && entry.grossWeight !== null
+              ? Number(entry.grossWeight)
+              : null;
+        const tareWeight =
+          entry.tare_weight !== undefined && entry.tare_weight !== "" && entry.tare_weight !== null
+            ? Number(entry.tare_weight)
+            : entry.tareWeight !== undefined && entry.tareWeight !== "" && entry.tareWeight !== null
+              ? Number(entry.tareWeight)
+              : null;
+        const netWeight =
+          grossWeight !== null && tareWeight !== null
+            ? Math.round((grossWeight - tareWeight) * 100) / 100
+            : entry.net_weight !== undefined && entry.net_weight !== ""
+              ? Number(entry.net_weight)
+              : null;
+
+        await connection.execute(
+          `INSERT INTO sqc_registers (
+            agency_id, load_id, trip_id, product_id, check_date, truck_number,
+            invoice_number, invoice_date, total_quantity, drawn_by,
+            serial_number, test_date, presence_of_seal, bung_leak, body_leak,
+            gross_weight, tare_weight, net_weight, remarks, created_by
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            agencyId,
+            isPurchaseLoad ? loadId : null,
+            loadMeta?.trip_id || null,
+            entry.product_id ? Number(entry.product_id) : itemsToApprove[0]?.product_id || null,
+            /^\d{4}-\d{2}-\d{2}$/.test(String(entry.check_date || "")) ? entry.check_date : defaultDate,
+            String(entry.truck_number || entry.truckNumber || entry.truck_no || "").trim() || null,
+            String(entry.invoice_number || entry.invoiceNumber || entry.invoice_no || loadMeta?.invoice_number || "").trim() || null,
+            /^\d{4}-\d{2}-\d{2}$/.test(String(entry.invoice_date || "")) ? entry.invoice_date : null,
+            Number(entry.total_quantity || entry.quantity || itemsToApprove.reduce((s, r) => s + Number(r.quantity || 0), 0)) || null,
+            String(entry.drawn_by || entry.drawnBy || "").trim() || null,
+            serialNumber,
+            String(entry.test_date || entry.testDate || "").trim() || null,
+            String(entry.presence_of_seal || entry.presenceOfSeal || "YES").toUpperCase() === "NO" ? "NO" : "YES",
+            String(entry.bung_leak || entry.bungLeak || "NO").toUpperCase() === "YES" ? "YES" : "NO",
+            String(entry.body_leak || entry.bodyLeak || "NO").toUpperCase() === "YES" ? "YES" : "NO",
+            grossWeight,
+            tareWeight,
+            netWeight,
+            String(entry.remarks || "").trim() || null,
+            req.user?.id || null,
+          ]
+        );
+      }
+    }
+
     await connection.commit();
 
     return res.json({
@@ -1447,6 +1514,7 @@ export const getCylinderProducts = async (req, res) => {
         LEFT JOIN categories c ON c.id = p.category_id
         LEFT JOIN stock s ON s.product_id = p.id AND s.agency_id = ?
         WHERE ${getAgencyProductSqlFilter("p")}
+          AND ${getGodownVisibleProductFilter("p", "c")}
         GROUP BY p.id, p.name, p.type, c.name
         HAVING COALESCE(SUM(s.empty_quantity), 0) > 0
            OR COALESCE(SUM(s.defective_quantity), 0) > 0
@@ -1497,6 +1565,7 @@ export const getCylinderProducts = async (req, res) => {
       LEFT JOIN categories c ON c.id = p.category_id
       LEFT JOIN stock s ON s.product_id = p.id AND s.agency_id = ?
       WHERE ${getAgencyProductSqlFilter("p")}
+        AND ${getGodownVisibleProductFilter("p", "c")}
       GROUP BY p.id, p.name, p.type, c.name
       ORDER BY p.type ASC, p.name ASC
     `, [req.user.agency_id, ...getAgencyProductFilterParams(req.user.agency_id)]);
@@ -2117,6 +2186,7 @@ export const getDefectiveLoads = async (req, res) => {
       LEFT JOIN stock s ON s.product_id = p.id AND s.agency_id = ?
       LEFT JOIN categories c ON c.id = p.category_id
       WHERE ${getAgencyProductSqlFilter("p")}
+        AND ${getGodownVisibleProductFilter("p", "c")}
       GROUP BY p.id, p.name, p.type, c.name
       HAVING COALESCE(SUM(s.defective_quantity), 0) > 0
       ORDER BY p.type ASC, p.name ASC
@@ -2391,6 +2461,36 @@ export const createDefectiveLoad = async (req, res) => {
         productId,
         defectiveQuantity: qty,
       }, req.user.agency_id);
+
+      // Req 6.4: Persist damage type, serial number, net weight, notes if supplied
+      const { damage_type, damageType, serial_number, serialNumber, net_weight, netWeight, customer_id, customerId } = req.body || {};
+      const effDamageType = String(damage_type || damageType || "").trim() || null;
+      const effSerial = String(serial_number || serialNumber || "").trim() || null;
+      const effNetWt =
+        net_weight !== undefined && net_weight !== "" && net_weight !== null
+          ? Number(net_weight)
+          : netWeight !== undefined && netWeight !== "" && netWeight !== null
+            ? Number(netWeight)
+            : null;
+      if (effDamageType || effSerial || effNetWt !== null || notes) {
+        await connection.execute(
+          `INSERT INTO defective_cylinder_details
+           (agency_id, stock_transaction_id, reference_id, product_id, customer_id, driver_id, damage_type, serial_number, net_weight, notes, assigned_date, recorded_by)
+           VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, CURDATE(), ?)`,
+          [
+            req.user.agency_id,
+            finalReferenceId,
+            productId,
+            customer_id || customerId || null,
+            stock_from === "driver" ? driver_id : null,
+            effDamageType,
+            effSerial,
+            effNetWt,
+            notes || null,
+            req.user?.id || null,
+          ]
+        );
+      }
 
       try {
         await syncTodaySnapshotWithLiveStock(connection, req.user.agency_id, productId);
@@ -3375,6 +3475,35 @@ export const approveReturnByCondition = async (req, res) => {
           productId: Number(row.product_id),
           defectiveQuantity: Number(row.quantity || 0),
         }, effectiveAgencyId);
+
+        const effDamageType = String(req.body?.damage_type || req.body?.damageType || "").trim() || null;
+        const effSerial = String(req.body?.serial_number || req.body?.serialNumber || "").trim() || null;
+        const effNetWt =
+          req.body?.net_weight !== undefined && req.body?.net_weight !== "" && req.body?.net_weight !== null
+            ? Number(req.body.net_weight)
+            : req.body?.netWeight !== undefined && req.body?.netWeight !== "" && req.body?.netWeight !== null
+              ? Number(req.body.netWeight)
+              : null;
+        if (effDamageType || effSerial || effNetWt !== null || req.body?.notes) {
+          await connection.execute(
+            `INSERT INTO defective_cylinder_details
+             (agency_id, stock_transaction_id, reference_id, product_id, customer_id, driver_id, damage_type, serial_number, net_weight, notes, assigned_date, recorded_by)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURDATE(), ?)`,
+            [
+              effectiveAgencyId,
+              row.id ? Number(row.id) : null,
+              row.reference_id || null,
+              Number(row.product_id),
+              req.body?.customer_id || req.body?.customerId || null,
+              driver_id || null,
+              effDamageType,
+              effSerial,
+              effNetWt,
+              String(req.body?.notes || "").trim() || null,
+              req.user?.id || null,
+            ]
+          );
+        }
       }
 
       try {
@@ -3427,6 +3556,7 @@ export const approveReturnByCondition = async (req, res) => {
 // so they are surfaced and approved separately from the driver returns.
 export const getTransferEmptyReturns = async (req, res) => {
   try {
+    const agencyId = Number(req.user?.agency_id || 1);
     const [rows] = await db.execute(
       `
       SELECT
@@ -3451,8 +3581,10 @@ export const getTransferEmptyReturns = async (req, res) => {
         AND st.driver_id IS NULL
         AND st.stock_from = 'default'
         AND COALESCE(st.isApproved, 0) = 0
+        AND t.agency_id = ?
       ORDER BY st.created_at DESC, st.id DESC
-      `
+      `,
+      [agencyId]
     );
 
     const data = rows.map((row) => ({
@@ -3493,9 +3625,10 @@ export const approveTransferEmptyReturn = async (req, res) => {
 
     await connection.beginTransaction();
 
+    const agencyId = Number(req.user?.agency_id || 1);
     const [rows] = await connection.execute(
       `
-      SELECT st.id, st.product_id, st.quantity
+      SELECT st.id, st.product_id, st.quantity, st.stock_area_id, st.agency_id
       FROM stock_transactions st
       JOIN customer_connection_transfers t ON t.id = st.reference_id
       WHERE st.id = ?
@@ -3503,9 +3636,10 @@ export const approveTransferEmptyReturn = async (req, res) => {
         AND st.driver_id IS NULL
         AND st.stock_from = 'default'
         AND COALESCE(st.isApproved, 0) = 0
+        AND t.agency_id = ?
       LIMIT 1
       `,
-      [txnId]
+      [txnId, agencyId]
     );
 
     if (!rows.length) {
@@ -3517,7 +3651,6 @@ export const approveTransferEmptyReturn = async (req, res) => {
     }
 
     const row = rows[0];
-    const agencyId = req.user?.agency_id || row.agency_id || 1;
 
     await increaseStock(connection, {
       productId: Number(row.product_id),
@@ -3528,6 +3661,17 @@ export const approveTransferEmptyReturn = async (req, res) => {
       `UPDATE stock_transactions SET isApproved = 1, agency_id = ? WHERE id = ?`,
       [agencyId, txnId]
     );
+
+    try {
+      await syncTodaySnapshotWithLiveStock(
+        connection,
+        agencyId,
+        Number(row.product_id),
+        row.stock_area_id || DEFAULT_STOCK_AREA_ID
+      );
+    } catch (snapErr) {
+      console.warn("approveTransferEmptyReturn snapshot sync warning:", snapErr.message);
+    }
 
     await connection.commit();
 
@@ -4434,6 +4578,34 @@ export const reviewDefectiveLoad = async (req, res) => {
         const pid = Number(row.product_id);
         const qty = Number(row.quantity || 0);
         await increaseStock(connection, { productId: pid, defectiveQuantity: qty }, agencyId);
+
+        const effDamageType = String(req.body?.damage_type || req.body?.damageType || "").trim() || null;
+        const effSerial = String(req.body?.serial_number || req.body?.serialNumber || "").trim() || null;
+        const effNetWt =
+          req.body?.net_weight !== undefined && req.body?.net_weight !== "" && req.body?.net_weight !== null
+            ? Number(req.body.net_weight)
+            : req.body?.netWeight !== undefined && req.body?.netWeight !== "" && req.body?.netWeight !== null
+              ? Number(req.body.netWeight)
+              : null;
+        await connection.execute(
+          `INSERT INTO defective_cylinder_details
+           (agency_id, stock_transaction_id, reference_id, product_id, customer_id, driver_id, damage_type, serial_number, net_weight, notes, assigned_date, recorded_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURDATE(), ?)`,
+          [
+            agencyId,
+            Number(row.id),
+            referenceId,
+            pid,
+            req.body?.customer_id || req.body?.customerId || null,
+            row.driver_id ? Number(row.driver_id) : null,
+            effDamageType,
+            effSerial,
+            effNetWt,
+            String(req.body?.notes || "").trim() || null,
+            req.user?.id || null,
+          ]
+        );
+
         try {
           await syncTodaySnapshotWithLiveStock(connection, agencyId, pid);
         } catch (e) {
@@ -4470,5 +4642,269 @@ export const reviewDefectiveLoad = async (req, res) => {
     });
   } finally {
     connection.release();
+  }
+};
+
+
+// Req 6.4: Defective Damage / Leakage Type Dropdown Master
+export const getDefectiveDamageTypes = async (req, res) => {
+  try {
+    const agencyId = Number(req.user?.agency_id || 1);
+    const [rows] = await db.query(
+      `SELECT id, agency_id, name FROM defective_damage_types
+       WHERE is_active = 1 AND (agency_id IS NULL OR agency_id = ?)
+       ORDER BY (agency_id IS NULL) DESC, name ASC`,
+      [agencyId]
+    );
+    return res.json({
+      success: true,
+      data: rows.map((r) => ({ id: Number(r.id), name: r.name, isCustom: r.agency_id !== null })),
+    });
+  } catch (error) {
+    console.error("getDefectiveDamageTypes error:", error);
+    return res.status(500).json({ success: false, message: "Failed to fetch damage types" });
+  }
+};
+
+export const createDefectiveDamageType = async (req, res) => {
+  try {
+    const agencyId = Number(req.user?.agency_id || 1);
+    const name = String(req.body?.name || "").trim();
+    if (!name) {
+      return res.status(400).json({ success: false, message: "Damage / leakage type name is required" });
+    }
+    const [existing] = await db.query(
+      `SELECT id, name FROM defective_damage_types
+       WHERE (agency_id IS NULL OR agency_id = ?) AND LOWER(name) = LOWER(?) LIMIT 1`,
+      [agencyId, name]
+    );
+    if (existing.length) {
+      return res.status(200).json({ success: true, data: existing[0], message: "Damage type already exists" });
+    }
+    const [insertRes] = await db.query(
+      `INSERT INTO defective_damage_types (agency_id, name, is_active, created_by) VALUES (?, ?, 1, ?)`,
+      [agencyId, name.slice(0, 120), req.user?.id || null]
+    );
+    return res.status(201).json({
+      success: true,
+      message: "Damage / leakage type added",
+      data: { id: insertRes.insertId, name, isCustom: true },
+    });
+  } catch (error) {
+    console.error("createDefectiveDamageType error:", error);
+    return res.status(500).json({ success: false, message: "Failed to add damage type" });
+  }
+};
+
+// Req 8: Pre Delivery Check (PDC) Register
+export const getPdcRegister = async (req, res) => {
+  try {
+    const agencyId = Number(req.user?.agency_id || 1);
+    const { startDate, endDate } = resolveDateRange(req.query);
+    const hasExplicitRange = Boolean(req.query?.startDate && req.query?.endDate);
+    const params = [agencyId];
+    let where = "WHERE pr.agency_id = ?";
+    if (hasExplicitRange) {
+      where += " AND pr.check_date BETWEEN ? AND ?";
+      params.push(startDate, endDate);
+    }
+
+    const [rows] = await db.query(
+      `SELECT pr.*, p.name AS product_name
+       FROM pdc_registers pr
+       LEFT JOIN products p ON p.id = pr.product_id
+       ${where}
+       ORDER BY pr.check_date DESC, pr.id DESC`,
+      params
+    );
+
+    return res.json({
+      success: true,
+      data: rows.map((r) => ({
+        id: Number(r.id),
+        checkDate: r.check_date instanceof Date ? r.check_date.toISOString().slice(0, 10) : String(r.check_date || "").slice(0, 10),
+        vehicleNumber: r.vehicle_number || "-",
+        driverId: r.driver_id ? Number(r.driver_id) : null,
+        driverName: r.driver_name || "-",
+        productId: r.product_id ? Number(r.product_id) : null,
+        categoryName: r.category_name || r.product_name || "-",
+        tripNo: r.trip_no,
+        cylinderCount: Number(r.cylinder_count || 0),
+        weightCheck: r.weight_check,
+        sealOk: r.seal_ok,
+        bungLeak: r.bung_leak,
+        bodyLeak: r.body_leak,
+        stDue: r.st_due,
+        remarks: r.remarks || "",
+      })),
+    });
+  } catch (error) {
+    console.error("getPdcRegister error:", error);
+    return res.status(500).json({ success: false, message: "Failed to load PDC register" });
+  }
+};
+
+export const createPdcRegisterEntry = async (req, res) => {
+  try {
+    const agencyId = Number(req.user?.agency_id || 1);
+    const rawDate = String(req.body?.check_date || req.body?.checkDate || "").trim();
+    const checkDate = DATE_ONLY_REGEX.test(rawDate) ? rawDate : getTodayIsoDate();
+    const tripNo = String(req.body?.trip_no || req.body?.tripNo || "I trip").trim();
+    const cylinderCount = Number(
+      req.body?.cylinder_count ?? req.body?.cylinderCount ?? req.body?.no_of_cylinders ?? req.body?.noOfCylinders ?? 0
+    );
+
+    if (cylinderCount <= 0) {
+      return res.status(400).json({ success: false, message: "No of cylinders must be greater than 0" });
+    }
+
+    const [insertRes] = await db.query(
+      `INSERT INTO pdc_registers (
+        agency_id, check_date, vehicle_number, driver_id, driver_name,
+        product_id, category_name, trip_no, cylinder_count,
+        weight_check, seal_ok, bung_leak, body_leak, st_due, remarks, created_by
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        agencyId,
+        checkDate,
+        String(req.body?.vehicle_number || req.body?.vehicleNumber || req.body?.vehicle_no || req.body?.vehicleNo || "").trim() || null,
+        req.body?.driver_id || req.body?.driverId ? Number(req.body?.driver_id || req.body?.driverId) : null,
+        String(req.body?.driver_name || req.body?.driverName || req.body?.delivery_boy_name || req.body?.deliveryBoyName || "").trim() || null,
+        req.body?.product_id || req.body?.productId ? Number(req.body?.product_id || req.body?.productId) : null,
+        String(req.body?.category_name || req.body?.categoryName || req.body?.category || "").trim() || null,
+        tripNo,
+        Math.floor(cylinderCount),
+        String(req.body?.weight_check || req.body?.weightCheck || "OK").toUpperCase() === "NOT_OK" ? "NOT_OK" : "OK",
+        String(req.body?.seal_ok || req.body?.sealOk || "OK").toUpperCase() === "NOT_OK" ? "NOT_OK" : "OK",
+        String(req.body?.bung_leak || req.body?.bungLeak || "NO").toUpperCase() === "YES" ? "YES" : "NO",
+        String(req.body?.body_leak || req.body?.bodyLeak || "NO").toUpperCase() === "YES" ? "YES" : "NO",
+        String(req.body?.st_due || req.body?.stDue || "NO").toUpperCase() === "YES" ? "YES" : "NO",
+        String(req.body?.remarks || "").trim() || null,
+        req.user?.id || null,
+      ]
+    );
+
+    return res.status(201).json({
+      success: true,
+      message: "PDC Register entry saved",
+      data: { id: insertRes.insertId },
+    });
+  } catch (error) {
+    console.error("createPdcRegisterEntry error:", error);
+    return res.status(500).json({ success: false, message: "Failed to save PDC entry" });
+  }
+};
+
+// Req 9: Statistical Quality Check (SQC) Register
+export const getSqcRegister = async (req, res) => {
+  try {
+    const agencyId = Number(req.user?.agency_id || 1);
+    const { startDate, endDate } = resolveDateRange(req.query);
+    const hasExplicitRange = Boolean(req.query?.startDate && req.query?.endDate);
+    const params = [agencyId];
+    let where = "WHERE sqc.agency_id = ?";
+    if (hasExplicitRange) {
+      where += " AND sqc.check_date BETWEEN ? AND ?";
+      params.push(startDate, endDate);
+    }
+    if (req.query?.loadId) {
+      where += " AND sqc.load_id = ?";
+      params.push(Number(req.query.loadId));
+    }
+
+    const [rows] = await db.query(
+      `SELECT sqc.*, p.name AS product_name
+       FROM sqc_registers sqc
+       LEFT JOIN products p ON p.id = sqc.product_id
+       ${where}
+       ORDER BY sqc.check_date DESC, sqc.id DESC`,
+      params
+    );
+
+    return res.json({
+      success: true,
+      data: rows.map((r) => ({
+        id: Number(r.id),
+        loadId: r.load_id ? Number(r.load_id) : null,
+        tripId: r.trip_id ? Number(r.trip_id) : null,
+        checkDate: r.check_date instanceof Date ? r.check_date.toISOString().slice(0, 10) : String(r.check_date || "").slice(0, 10),
+        truckNumber: r.truck_number || "-",
+        invoiceNumber: r.invoice_number || "-",
+        invoiceDate: r.invoice_date ? (r.invoice_date instanceof Date ? r.invoice_date.toISOString().slice(0, 10) : String(r.invoice_date).slice(0, 10)) : "-",
+        totalQuantity: r.total_quantity !== null ? Number(r.total_quantity) : null,
+        drawnBy: r.drawn_by || "-",
+        productName: r.product_name || "-",
+        serialNumber: r.serial_number || "-",
+        testDate: r.test_date || "-",
+        presenceOfSeal: r.presence_of_seal,
+        bungLeak: r.bung_leak,
+        bodyLeak: r.body_leak,
+        grossWeight: r.gross_weight !== null ? Number(r.gross_weight) : null,
+        tareWeight: r.tare_weight !== null ? Number(r.tare_weight) : null,
+        netWeight: r.net_weight !== null ? Number(r.net_weight) : null,
+        remarks: r.remarks || "",
+      })),
+    });
+  } catch (error) {
+    console.error("getSqcRegister error:", error);
+    return res.status(500).json({ success: false, message: "Failed to load SQC register" });
+  }
+};
+
+export const createSqcRegisterEntry = async (req, res) => {
+  try {
+    const agencyId = Number(req.user?.agency_id || 1);
+    const rawDate = String(req.body?.check_date || req.body?.checkDate || "").trim();
+    const checkDate = DATE_ONLY_REGEX.test(rawDate) ? rawDate : getTodayIsoDate();
+    const grossWeight = req.body?.gross_weight !== "" && req.body?.gross_weight != null ? Number(req.body.gross_weight) : null;
+    const tareWeight = req.body?.tare_weight !== "" && req.body?.tare_weight != null ? Number(req.body.tare_weight) : null;
+    const netWeight =
+      grossWeight !== null && tareWeight !== null
+        ? Math.round((grossWeight - tareWeight) * 100) / 100
+        : req.body?.net_weight !== "" && req.body?.net_weight != null
+          ? Number(req.body.net_weight)
+          : null;
+
+    const [insertRes] = await db.query(
+      `INSERT INTO sqc_registers (
+        agency_id, load_id, trip_id, product_id, check_date, truck_number,
+        invoice_number, invoice_date, total_quantity, drawn_by,
+        serial_number, test_date, presence_of_seal, bung_leak, body_leak,
+        gross_weight, tare_weight, net_weight, remarks, created_by
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        agencyId,
+        req.body?.load_id ? Number(req.body.load_id) : null,
+        req.body?.trip_id ? Number(req.body.trip_id) : null,
+        req.body?.product_id ? Number(req.body.product_id) : null,
+        checkDate,
+        String(req.body?.truck_number || req.body?.truckNumber || req.body?.truck_no || req.body?.truckNo || "").trim() || null,
+        String(req.body?.invoice_number || req.body?.invoiceNumber || req.body?.invoice_no || req.body?.invoiceNo || "").trim() || null,
+        DATE_ONLY_REGEX.test(String(req.body?.invoice_date || "")) ? req.body.invoice_date : null,
+        (req.body?.total_quantity ?? req.body?.totalQuantity ?? req.body?.quantity)
+          ? Number(req.body?.total_quantity ?? req.body?.totalQuantity ?? req.body?.quantity)
+          : null,
+        String(req.body?.drawn_by || req.body?.drawnBy || "").trim() || null,
+        String(req.body?.serial_number || req.body?.serialNumber || "").trim() || null,
+        String(req.body?.test_date || req.body?.testDate || "").trim() || null,
+        String(req.body?.presence_of_seal || req.body?.presenceOfSeal || "YES").toUpperCase() === "NO" ? "NO" : "YES",
+        String(req.body?.bung_leak || req.body?.bungLeak || "NO").toUpperCase() === "YES" ? "YES" : "NO",
+        String(req.body?.body_leak || req.body?.bodyLeak || "NO").toUpperCase() === "YES" ? "YES" : "NO",
+        grossWeight,
+        tareWeight,
+        netWeight,
+        String(req.body?.remarks || "").trim() || null,
+        req.user?.id || null,
+      ]
+    );
+
+    return res.status(201).json({
+      success: true,
+      message: "SQC Register entry saved",
+      data: { id: insertRes.insertId, netWeight },
+    });
+  } catch (error) {
+    console.error("createSqcRegisterEntry error:", error);
+    return res.status(500).json({ success: false, message: "Failed to save SQC entry" });
   }
 };

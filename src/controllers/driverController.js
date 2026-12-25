@@ -1541,6 +1541,10 @@ export const createDriverSale = async (req, res) => {
       consumerNumber = null,
       consumer_id = null,
       consumerId = null,
+      complaint_id = null,
+      complaintId = null,
+      is_complaint_replacement = false,
+      isComplaintReplacement = false,
     } = req.body;
 
     const requestedBookingNumber =
@@ -1549,6 +1553,10 @@ export const createDriverSale = async (req, res) => {
       String(consumer_number || consumerNumber || "").trim() || null;
     const requestedConsumerId =
       String(consumer_id || consumerId || "").trim() || null;
+    const linkedComplaintId = Number(complaint_id || complaintId || 0) || null;
+    const isZeroValueReplacement = Boolean(
+      is_complaint_replacement || isComplaintReplacement || linkedComplaintId
+    );
 
     const numericDriverId = await resolveDriverId(driver_id, connection);
     const numericProductId = Number(product_id);
@@ -2007,16 +2015,22 @@ export const createDriverSale = async (req, res) => {
     }
 
     const unitPrice = Number(selectedProduct.price || 0);
-    const baseAmount = String(payment_method).toUpperCase() === "ONLINE"
-      ? requestedAmount
-      : unitPrice > 0
-        ? unitPrice * numericQuantity
-        : requestedAmount;
+    const effectiveUnitPrice = isZeroValueReplacement ? 0 : unitPrice;
+    const effectiveTransportationCharge = isZeroValueReplacement ? 0 : transportationCharge;
+    const baseAmount = isZeroValueReplacement
+      ? 0
+      : String(payment_method).toUpperCase() === "ONLINE"
+        ? requestedAmount
+        : unitPrice > 0
+          ? unitPrice * numericQuantity
+          : requestedAmount;
     const transportationTaxRate = selectedProduct.type === "COMMERCIAL" ? 0.18 : 0.05;
-    const transportationChargeTax = Math.round(transportationCharge * transportationTaxRate * 100) / 100;
-    const finalAmount = baseAmount + transportationCharge + transportationChargeTax;
+    const transportationChargeTax = isZeroValueReplacement
+      ? 0
+      : Math.round(effectiveTransportationCharge * transportationTaxRate * 100) / 100;
+    const finalAmount = baseAmount + effectiveTransportationCharge + transportationChargeTax;
 
-    const isCreditSale = String(payment_method).toUpperCase() === "CREDIT";
+    const isCreditSale = !isZeroValueReplacement && String(payment_method).toUpperCase() === "CREDIT";
     const initialReceived = isCreditSale ? 0 : finalAmount;
     const initialPending = isCreditSale ? finalAmount : 0;
     const initialCreditStatus = isCreditSale ? "PENDING" : "PAID";
@@ -2030,6 +2044,8 @@ export const createDriverSale = async (req, res) => {
         driver_id,
         client_tx_id,
         booking_number,
+        complaint_id,
+        is_complaint_replacement,
         address_id,
         total_amount,
         transportation_charge,
@@ -2043,7 +2059,7 @@ export const createDriverSale = async (req, res) => {
         pending_amount,
         credit_status
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'DELIVERED', NOW(), NOW(), NOW(), ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'DELIVERED', NOW(), NOW(), NOW(), ?, ?, ?)
       `,
       [
         agencyId,
@@ -2051,9 +2067,11 @@ export const createDriverSale = async (req, res) => {
         numericDriverId,
         normalizedClientTxId,
         requestedBookingNumber,
+        linkedComplaintId,
+        isZeroValueReplacement ? 1 : 0,
         addressId,
         finalAmount,
-        transportationCharge,
+        effectiveTransportationCharge,
         transportationChargeTax,
         payment_method,
         initialReceived,
@@ -2120,7 +2138,7 @@ export const createDriverSale = async (req, res) => {
         saleId,
         numericProductId,
         numericQuantity,
-        unitPrice,
+        effectiveUnitPrice,
         numericDeliveredQty,
         numericEmptyCylinderQty,
         finalEmptyCylinderStatus,
@@ -2166,7 +2184,7 @@ export const createDriverSale = async (req, res) => {
 
     const paymentId = paymentInsertResult.insertId;
 
-    if (payment_method === "CASH" || payment_method === "UPI") {
+    if (!isZeroValueReplacement && finalAmount > 0 && (payment_method === "CASH" || payment_method === "UPI")) {
       await connection.execute(
         `
         INSERT INTO settlement_history
@@ -2183,6 +2201,18 @@ export const createDriverSale = async (req, res) => {
         VALUES (?, ?, ?, ?, ?, ?, 'ASSIGNED', NOW())
         `,
         [agencyId, numericDriverId, saleId, paymentId, payment_method, finalAmount],
+      );
+    }
+
+    if (linkedComplaintId) {
+      await connection.execute(
+        `UPDATE customer_complaints
+         SET status = 'RESOLVED',
+             resolution_sale_id = ?,
+             resolution_notes = COALESCE(resolution_notes, 'Zero-value replacement supply completed'),
+             updated_at = NOW()
+         WHERE id = ? AND agency_id = ?`,
+        [saleId, linkedComplaintId, agencyId],
       );
     }
 
@@ -3003,14 +3033,9 @@ export const settleDriverCollectionsByMethod = async (req, res) => {
     for (const row of rows) {
       if (remainingToSettle <= 0) break;
       const rowAmount = Number(row.amount);
-      const isOriginalOnline =
-        ["UPI", "ONLINE"].includes(row.sale_payment_method) ||
-        ["UPI", "ONLINE"].includes(row.original_method);
-      const newMethod = isOriginalOnline
-        ? ["UPI", "ONLINE"].includes(row.sale_payment_method)
-          ? row.sale_payment_method
-          : row.original_method
-        : method;
+      // Record the exact handover mode chosen by the driver (CASH or UPI),
+      // rather than overwriting CASH settlements with the original sale's UPI mode.
+      const newMethod = method;
 
       if (rowAmount <= remainingToSettle) {
         await connection.execute(
@@ -3412,7 +3437,7 @@ export const getDriverCollectionHistory = async (req, res) => {
         FROM sales s
         WHERE s.driver_id = ?
           AND s.status = 'DELIVERED'
-          AND s.payment_method = 'ONLINE'
+          AND s.payment_method IN ('ONLINE', 'CREDIT')
           AND DATE(COALESCE(s.delivered_at, s.created_at)) BETWEEN ? AND ?
           AND NOT EXISTS (SELECT 1 FROM settlement_history sh2 WHERE sh2.sale_id = s.id)
       ) combined
@@ -3438,7 +3463,7 @@ export const getDriverCollectionHistory = async (req, res) => {
           FROM sales s
           WHERE s.driver_id = ?
             AND s.status = 'DELIVERED'
-            AND s.payment_method = 'ONLINE'
+            AND s.payment_method IN ('ONLINE', 'CREDIT')
             AND DATE(COALESCE(s.delivered_at, s.created_at)) BETWEEN ? AND ?
             AND NOT EXISTS (SELECT 1 FROM settlement_history sh2 WHERE sh2.sale_id = s.id)
         ) combined
@@ -3516,14 +3541,14 @@ export const getDriverCollectionHistory = async (req, res) => {
         [numericDriverId, collectionDate],
       );
 
-      // Fetch ONLINE sales on this date that have NO settlement_history entry
+      // Fetch ONLINE and CREDIT sales on this date that have NO settlement_history entry (Req 12)
       const [onlineSaleRows] = await db.execute(
         `
         SELECT
           s.id AS sale_id,
           s.total_amount AS amount,
           s.payment_method AS payment_mode,
-          'ASSIGNED' AS settlement_history_status,
+          COALESCE(s.credit_status, 'PENDING') AS settlement_history_status,
           COALESCE(s.delivered_at, s.created_at) AS created_at,
           u.name AS customer_name,
           COALESCE(u.phone, '') AS customer_phone,
@@ -3537,10 +3562,10 @@ export const getDriverCollectionHistory = async (req, res) => {
         LEFT JOIN products p ON p.id = si.product_id
         WHERE s.driver_id = ?
           AND s.status = 'DELIVERED'
-          AND s.payment_method = 'ONLINE'
+          AND s.payment_method IN ('ONLINE', 'CREDIT')
           AND DATE(COALESCE(s.delivered_at, s.created_at)) = ?
           AND NOT EXISTS (SELECT 1 FROM settlement_history sh3 WHERE sh3.sale_id = s.id)
-        GROUP BY s.id, s.total_amount, s.payment_method, s.delivered_at, s.created_at, u.name, u.phone, u.consumer_number
+        GROUP BY s.id, s.total_amount, s.payment_method, s.credit_status, s.delivered_at, s.created_at, u.name, u.phone, u.consumer_number
         ORDER BY COALESCE(s.delivered_at, s.created_at) DESC, s.id DESC
         `,
         [numericDriverId, collectionDate],
@@ -3628,9 +3653,9 @@ export const getDriverCollectionHistory = async (req, res) => {
       const itemWiseBreakdown = Array.from(itemMap.values());
 
       const mappedTransactions = allTransactionRows.map((row) => {
-        const isOnline = ["UPI", "ONLINE", "CARD", "NET_BANKING"].includes(
-          String(row.payment_mode || "").toUpperCase()
-        );
+        const modeUpper = String(row.payment_mode || "").toUpperCase();
+        const isCredit = modeUpper === "CREDIT";
+        const isOnline = ["UPI", "ONLINE", "CARD", "NET_BANKING"].includes(modeUpper);
         const itemsList = saleItemsMap[row.sale_id] || [];
         return {
           saleId: Number(row.sale_id),
@@ -3640,6 +3665,7 @@ export const getDriverCollectionHistory = async (req, res) => {
           amount: Number(row.amount || 0),
           paymentMode: row.payment_mode || "N/A",
           isOnline,
+          isCredit,
           domQty: Number(row.dom_qty || 0),
           comQty: Number(row.com_qty || 0),
           itemsQty: Number(row.items_qty || 0),
@@ -3649,7 +3675,8 @@ export const getDriverCollectionHistory = async (req, res) => {
         };
       });
 
-      const cashTransactions = mappedTransactions.filter((t) => !t.isOnline);
+      const cashTransactions = mappedTransactions.filter((t) => !t.isOnline && !t.isCredit);
+      const creditTransactions = mappedTransactions.filter((t) => t.isCredit);
       const upiTransactions = mappedTransactions.filter(
         (t) => String(t.paymentMode || "").toUpperCase() === "UPI",
       );
@@ -3661,8 +3688,11 @@ export const getDriverCollectionHistory = async (req, res) => {
       const onlineTransactions = mappedTransactions.filter((t) => t.isOnline);
 
       const cashAmount = Number(summaryRows[0]?.cash_amount || 0);
-      // Include ONLINE sales amounts that have no settlement_history entry
-      const onlineSalesOnlyAmount = onlineSaleRows.reduce((sum, r) => sum + Number(r.amount || 0), 0);
+      // Include ONLINE-only sales separately from CREDIT sales
+      const onlineSalesOnlyAmount = onlineSaleRows
+        .filter((r) => String(r.payment_mode || "").toUpperCase() === "ONLINE")
+        .reduce((sum, r) => sum + Number(r.amount || 0), 0);
+      const creditAmount = creditTransactions.reduce((sum, r) => sum + Number(r.amount || 0), 0);
       const upiAmount = Number(summaryRows[0]?.upi_amount || 0) + onlineSalesOnlyAmount;
 
       const displayStatus =
@@ -3670,7 +3700,7 @@ export const getDriverCollectionHistory = async (req, res) => {
 
       items.push({
         date: collectionDate,
-        totalAmount: cashAmount + upiAmount,
+        totalAmount: cashAmount + upiAmount + creditAmount,
         summary: {
           cash: {
             amount: cashAmount,
@@ -3684,10 +3714,17 @@ export const getDriverCollectionHistory = async (req, res) => {
             count: onlineTransactions.length,
             settledAt: null,
           },
+          credit: {
+            amount: creditAmount,
+            status: creditAmount > 0 ? "PENDING" : null,
+            count: creditTransactions.length,
+            settledAt: null,
+          },
         },
         itemWiseBreakdown,
         transactions: mappedTransactions,
         cashTransactions,
+        creditTransactions,
         upiTransactions,
         iocOnlineTransactions,
         onlineTransactions,
@@ -6270,5 +6307,132 @@ export const cancelDriverBooking = async (req, res) => {
     });
   } finally {
     connection.release();
+  }
+};
+
+
+// Req 6.1 & 6.2: Assigned complaints in Delivery Agent mobile app
+export const getDriverAssignedComplaints = async (req, res) => {
+  try {
+    const agencyId = Number(req.user?.agency_id || 1);
+    const numericDriverId = await resolveDriverId(req.params.driverId);
+
+    if (!numericDriverId) {
+      return res.status(400).json({ success: false, message: "Valid driverId is required" });
+    }
+
+    const [[driverRow]] = await db.query(
+      `SELECT id, user_id FROM drivers WHERE id = ? AND agency_id = ? LIMIT 1`,
+      [numericDriverId, agencyId]
+    );
+    if (!driverRow) {
+      return res.status(404).json({ success: false, message: "Driver not found" });
+    }
+
+    const [rows] = await db.query(
+      `
+      SELECT
+        cc.id,
+        cc.customer_id,
+        cc.issue_type,
+        cc.description,
+        cc.priority,
+        cc.status,
+        cc.accepted_at,
+        cc.resolution_sale_id,
+        cc.resolution_notes,
+        cc.created_at,
+        u.name AS customer_name,
+        u.phone AS customer_phone,
+        u.consumer_number,
+        u.customer_type,
+        (SELECT a.address FROM addresses a WHERE a.user_id = u.id ORDER BY a.is_default DESC, a.id DESC LIMIT 1) AS address
+      FROM customer_complaints cc
+      LEFT JOIN users u ON u.id = cc.customer_id
+      WHERE cc.agency_id = ?
+        AND cc.assigned_to = ?
+      ORDER BY
+        CASE WHEN cc.status = 'OPEN' THEN 0 WHEN cc.status = 'IN_PROGRESS' THEN 1 ELSE 2 END,
+        cc.created_at DESC
+      `,
+      [agencyId, driverRow.user_id]
+    );
+
+    return res.status(200).json({
+      success: true,
+      data: rows.map((r) => ({
+        id: Number(r.id),
+        customerId: r.customer_id ? Number(r.customer_id) : null,
+        customerName: r.customer_name || "Customer",
+        phone: r.customer_phone || "",
+        consumerNumber: r.consumer_number || "",
+        customerType: r.customer_type || "EXISTING",
+        address: r.address || "",
+        issueType: r.issue_type,
+        description: r.description || "",
+        priority: r.priority || "MEDIUM",
+        status: r.status,
+        acceptedAt: r.accepted_at || null,
+        resolutionSaleId: r.resolution_sale_id ? Number(r.resolution_sale_id) : null,
+        resolutionNotes: r.resolution_notes || null,
+        createdAt: r.created_at,
+      })),
+    });
+  } catch (error) {
+    console.error("getDriverAssignedComplaints error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to load assigned complaints",
+      error: error.message,
+    });
+  }
+};
+
+export const acceptDriverComplaint = async (req, res) => {
+  try {
+    const agencyId = Number(req.user?.agency_id || 1);
+    const complaintId = Number(req.params.complaintId);
+    const userId = Number(req.user?.id || 0);
+
+    if (!complaintId) {
+      return res.status(400).json({ success: false, message: "Valid complaintId is required" });
+    }
+
+    const [[complaint]] = await db.query(
+      `SELECT id, assigned_to, status FROM customer_complaints WHERE id = ? AND agency_id = ? LIMIT 1`,
+      [complaintId, agencyId]
+    );
+    if (!complaint) {
+      return res.status(404).json({ success: false, message: "Complaint not found" });
+    }
+    if (Number(complaint.assigned_to) !== userId) {
+      return res.status(403).json({ success: false, message: "This complaint is not assigned to you" });
+    }
+    if (complaint.status === "RESOLVED") {
+      return res.status(400).json({ success: false, message: "Complaint is already resolved" });
+    }
+
+    await db.query(
+      `UPDATE customer_complaints
+       SET status = 'IN_PROGRESS',
+           accepted_at = COALESCE(accepted_at, NOW()),
+           accepted_by = COALESCE(accepted_by, ?),
+           updated_at = NOW()
+       WHERE id = ? AND agency_id = ?`,
+      [userId, complaintId, agencyId]
+    );
+
+    return res.status(200).json({
+      success: true,
+      message: "Complaint accepted. You can now deliver a zero-value replacement supply.",
+      data: { id: complaintId, status: "IN_PROGRESS" },
+    });
+  } catch (error) {
+    console.error("acceptDriverComplaint error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to accept complaint",
+      error: error.message,
+    });
   }
 };
