@@ -2,7 +2,7 @@ import db from "../config/db.js";
 import { findCustomerForLookup } from "../utils/customerLookup.js";
 import { ensurePrProductsAndStock } from "./prPenaltyController.js";
 import { resolveOrCreateAgencyStockAreaId } from "../utils/agencyStockScope.js";
-import { syncTodaySnapshotWithLiveStock } from "../utils/stockLedger.js";
+import { ensureDailyStockTable, syncTodaySnapshotWithLiveStock } from "../utils/stockLedger.js";
 
 const getExistingCustomerSnapshot = async (connection, existingCustomerId) => {
   const [latestConnectionRows] = await connection.query(
@@ -100,6 +100,7 @@ const ensureTransferAgencyTable = async (connection) => {
     `
     CREATE TABLE IF NOT EXISTS customer_transfer_agencies (
       id INT NOT NULL AUTO_INCREMENT,
+      agency_id INT NOT NULL,
       transfer_id INT NOT NULL,
       existing_customer_id INT NOT NULL,
       agency_name VARCHAR(255) NOT NULL,
@@ -277,8 +278,8 @@ export const createCustomerTransfer = async (req, res) => {
     const agencyId = req.user.agency_id;
 
     const [existingCustomerRows] = await connection.query(
-      "SELECT id, name, agency_id FROM users WHERE id = ? AND role = 'CUSTOMER' LIMIT 1",
-      [Number(existingCustomerId)]
+      "SELECT id, name, agency_id FROM users WHERE id = ? AND agency_id = ? AND role = 'CUSTOMER' LIMIT 1",
+      [Number(existingCustomerId), agencyId]
     );
 
     if (!existingCustomerRows.length) {
@@ -306,6 +307,7 @@ export const createCustomerTransfer = async (req, res) => {
 
     await ensureRegulatorReceivedColumn(connection);
     await ensureTransferAgencyTable(connection);
+    await ensureDailyStockTable(connection);
 
     await connection.beginTransaction();
 
@@ -414,13 +416,13 @@ export const createCustomerTransfer = async (req, res) => {
       }
     }
 
-    // Req 4: Increase Normal PR stock when Regulator (PR) received is checked
+    // Req 4: Increase Defective PR stock when Regulator (PR) received is checked
     if (regulatorReceivedValue === 1) {
-      const { normalPrId } = await ensurePrProductsAndStock(connection, agencyId);
+      const { defectivePrId } = await ensurePrProductsAndStock(connection, agencyId);
       const [[prStockRow]] = await connection.query(
         `SELECT id FROM stock WHERE product_id = ? AND agency_id = ?
          ORDER BY (stock_area_id = ?) DESC, id ASC LIMIT 1 FOR UPDATE`,
-        [normalPrId, agencyId, stockAreaId]
+        [defectivePrId, agencyId, stockAreaId]
       );
       if (prStockRow) {
         await connection.query(
@@ -435,17 +437,17 @@ export const createCustomerTransfer = async (req, res) => {
         await connection.query(
           `INSERT INTO stock (product_id, stock_area_id, quantity, system_quantity, empty_quantity, system_empty_quantity, agency_id)
            VALUES (?, ?, 1, 1, 0, 0, ?)`,
-          [normalPrId, stockAreaId, agencyId]
+          [defectivePrId, stockAreaId, agencyId]
         );
       }
       await connection.query(
         `INSERT INTO stock_transactions
          (product_id, stock_area_id, type, quantity, isApproved, reference_id, created_by, driver_id, stock_from, is_defective, agency_id)
-         VALUES (?, ?, 'EMPTY_RETURN', 1, 1, ?, ?, NULL, 'default', 0, ?)`,
-        [normalPrId, stockAreaId, transferId, req.user?.id || null, agencyId]
+         VALUES (?, ?, 'ADJUSTMENT_ADD', 1, 1, ?, ?, NULL, 'default', 1, ?)`,
+        [defectivePrId, stockAreaId, transferId, req.user?.id || null, agencyId]
       );
       try {
-        await syncTodaySnapshotWithLiveStock(connection, agencyId, normalPrId, stockAreaId);
+        await syncTodaySnapshotWithLiveStock(connection, agencyId, defectivePrId, stockAreaId);
       } catch (snapErr) {
         console.warn("transfer PR snapshot sync warning:", snapErr.message);
       }

@@ -1,3 +1,4 @@
+import { cylinderSql, iocAmountSql } from "../utils/onlineAmounts.js";
 import db from "../config/db.js";
 
 const round2 = (v) => Math.round(Number(v || 0) * 100) / 100;
@@ -128,7 +129,10 @@ export const getCashierOnlineSalesOverview = async (req, res) => {
         COALESCE(cu.name, 'Customer') AS customer_name,
         COALESCE(cu.consumer_number, '-') AS consumer_number,
         COALESCE(du.name, '-') AS driver_name,
-        COALESCE(s.total_amount, 0) AS total_amount,
+        ${iocAmountSql} AS total_amount,
+        ${cylinderSql} AS cylinder_amount,
+        s.transportation_cash,
+        COALESCE(s.transportation_charge_tax, 0) AS transport_tax,
         COALESCE(s.transportation_charge, 0) AS transportation_charge,
         (
           SELECT GROUP_CONCAT(CONCAT(p.name, ' x ', si.quantity) ORDER BY p.name SEPARATOR ', ')
@@ -198,7 +202,10 @@ export const getCashierOnlineSalesOverview = async (req, res) => {
           driverName: r.driver_name,
           itemsSummary: r.items_summary || "-",
           totalAmount: round2(r.total_amount),
+          cylinderAmount: round2(r.cylinder_amount),
           transportationCharge: round2(r.transportation_charge),
+          transportationTax: round2(r.transport_tax),
+          transportationCash: Number(r.transportation_cash) === 1,
         })),
         reconciliations: reconRows.map((r) => ({
           id: Number(r.id),
@@ -252,20 +259,17 @@ export const reconcileCashierOnlineSales = async (req, res) => {
 
     const [[expRow]] = await db.query(
       `
-      SELECT COALESCE(SUM(total_amount), 0) AS expected_total
-      FROM sales
-      WHERE agency_id = ?
-        AND payment_method = 'ONLINE'
-        AND status = 'DELIVERED'
-        AND DATE(COALESCE(delivered_at, created_at)) BETWEEN ? AND ?
+      SELECT COALESCE(SUM(${iocAmountSql}), 0) AS expected_total
+      FROM sales s
+      WHERE s.agency_id = ?
+        AND s.payment_method = 'ONLINE'
+        AND s.status = 'DELIVERED'
+        AND DATE(COALESCE(s.delivered_at, s.created_at)) BETWEEN ? AND ?
       `,
       [agencyId, startDate, endDate]
     );
 
-    const expectedAmount =
-      req.body.expected_amount !== undefined && Number(req.body.expected_amount) >= 0
-        ? round2(req.body.expected_amount)
-        : round2(expRow?.expected_total || 0);
+    const expectedAmount = round2(expRow?.expected_total || 0);
     const differenceAmount = round2(receivedAmount - expectedAmount);
     const status =
       Math.abs(differenceAmount) < 0.01

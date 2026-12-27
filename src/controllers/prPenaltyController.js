@@ -1,4 +1,5 @@
 import db from "../config/db.js";
+import { ensureDailyStockTable } from "../utils/stockLedger.js";
 import { findCustomerForLookup } from "../utils/customerLookup.js";
 import {
   resolveOrCreateAgencyCategoryId,
@@ -31,11 +32,28 @@ export const lookupPenaltyCustomer = async (req, res) => {
     }
 
     const agencyId = req.user?.agency_id || null;
-    const customer = await findCustomerForLookup(connection, {
-      identifier: consumerNumber,
-      name: customerName,
-      agencyId,
-    });
+    let customer;
+    if (consumerNumber) {
+      // A partial number must never select the person who will be charged.
+      const digits = consumerNumber.replace(/\D/g, "");
+      const phone = /^(?:91|0)?\d{10}$/.test(digits) ? digits.slice(-10) : null;
+      const [matches] = await connection.query(
+        `SELECT u.id, u.name, u.phone, u.consumer_number,
+           (SELECT address FROM addresses WHERE user_id = u.id ORDER BY is_default DESC, id DESC LIMIT 1) AS address
+         FROM users u WHERE u.role = 'CUSTOMER' AND u.agency_id = ?
+           AND (u.consumer_number = ? OR u.phone = ? OR
+             RIGHT(REPLACE(REPLACE(REPLACE(u.phone,' ',''),'-',''),'+',''),10) = ?)
+         ORDER BY (u.consumer_number = ?) DESC LIMIT 2`,
+        [agencyId, consumerNumber, consumerNumber, phone, consumerNumber]
+      );
+      if (matches.length > 1 && String(matches[0].consumer_number) !== consumerNumber) {
+        return res.status(409).json({ success: false, message: "Shared phone number. Select the customer by name or enter their consumer number." });
+      }
+      customer = matches[0];
+    } else {
+      customer = await findCustomerForLookup(connection, { name: customerName, agencyId });
+      if (Number(customer?.agency_id) !== Number(agencyId)) customer = null;
+    }
 
     if (!customer) {
       return res.status(404).json({
@@ -71,7 +89,7 @@ export const lookupPenaltyCustomer = async (req, res) => {
 export const ensurePrProductsAndStock = async (connection, agencyId = 1) => {
   const safeAgencyId = Number(agencyId || 1);
   let [[cat]] = await connection.query(
-    "SELECT id FROM categories WHERE agency_id = ? AND (name LIKE '%Regulator%' OR name LIKE '%PR%') LIMIT 1",
+    "SELECT id FROM categories WHERE agency_id = ? AND (name LIKE '%Regulator%' OR UPPER(TRIM(name)) = 'PR') LIMIT 1",
     [safeAgencyId]
   );
   let categoryId = cat?.id;
@@ -141,7 +159,7 @@ export const ensurePrProductsAndStock = async (connection, agencyId = 1) => {
   );
   if (!normalStock) {
     await connection.query(
-      "INSERT INTO stock (product_id, stock_area_id, quantity, system_quantity, empty_quantity, system_empty_quantity, agency_id) VALUES (?, ?, 50, 50, 0, 0, ?)",
+      "INSERT INTO stock (product_id, stock_area_id, quantity, system_quantity, empty_quantity, system_empty_quantity, agency_id) VALUES (?, ?, 0, 0, 0, 0, ?)",
       [normalPr.id, stockAreaId, safeAgencyId]
     );
   }
@@ -165,16 +183,19 @@ export const getPrStockSummary = async (req, res) => {
 
   try {
     const agencyId = req.user?.agency_id || 1;
-    const { normalPrId, defectivePrId } = await ensurePrProductsAndStock(connection, agencyId);
-
-    const [[normalStock]] = await connection.query(
-      "SELECT COALESCE(SUM(quantity), 0) AS qty FROM stock WHERE product_id = ? AND agency_id = ?",
-      [normalPrId, agencyId]
+    // Reading the dashboard must not provision products or manufacture stock.
+    const [rows] = await connection.query(
+      `SELECT p.id, p.name, COALESCE(SUM(s.quantity), 0) AS qty
+       FROM products p LEFT JOIN stock s ON s.product_id = p.id AND s.agency_id = ?
+       WHERE (p.agency_id = ? OR (p.agency_id IS NULL AND s.id IS NOT NULL))
+         AND p.name IN ('Normal PR','PR Stock','Pressure Regulator','Defective PR','Defective PR Stock')
+       GROUP BY p.id, p.name, p.agency_id ORDER BY p.agency_id IS NULL, p.id`,
+      [agencyId, agencyId]
     );
-    const [[defectiveStock]] = await connection.query(
-      "SELECT COALESCE(SUM(quantity), 0) AS qty FROM stock WHERE product_id = ? AND agency_id = ?",
-      [defectivePrId, agencyId]
-    );
+    const normalStock = rows.find(row => !/^defective/i.test(row.name));
+    const defectiveStock = rows.find(row => /^defective/i.test(row.name));
+    const normalPrId = normalStock?.id ?? null;
+    const defectivePrId = defectiveStock?.id ?? null;
 
     return res.status(200).json({
       success: true,
@@ -226,7 +247,10 @@ export const createCustomerPenalty = async (req, res) => {
     }
 
     const agencyId = req.user.agency_id;
-    const moveQty = Math.max(parseInt(quantity, 10) || 1, 1);
+    const moveQty = Number(quantity);
+    if (!Number.isSafeInteger(moveQty) || moveQty < 1 || !["PENALTY", "REPLACEMENT"].includes(transactionType)) {
+      return res.status(400).json({ success: false, message: "Select a PR transaction and enter a positive whole quantity." });
+    }
 
     const [customerRows] = await connection.query(
       `
@@ -235,9 +259,9 @@ export const createCustomerPenalty = async (req, res) => {
         name,
         consumer_number AS consumer_number
       FROM users
-      WHERE id = ? AND role = 'CUSTOMER' LIMIT 1
+      WHERE id = ? AND agency_id = ? AND role = 'CUSTOMER' LIMIT 1
       `,
-      [Number(customerId)]
+      [Number(customerId), agencyId]
     );
 
     if (!customerRows.length) {
@@ -249,6 +273,7 @@ export const createCustomerPenalty = async (req, res) => {
 
     const customer = customerRows[0];
 
+    await ensureDailyStockTable(connection);
     await connection.beginTransaction();
 
     const { normalPrId, defectivePrId } = await ensurePrProductsAndStock(connection, agencyId);
@@ -268,7 +293,7 @@ export const createCustomerPenalty = async (req, res) => {
       `,
       [
         Number(customer.id),
-        customer.consumer_number,
+        customer.consumer_number || '',
         customer.name,
         String(penaltyReason).trim(),
         Number(amount.toFixed(2)),
@@ -276,40 +301,39 @@ export const createCustomerPenalty = async (req, res) => {
       ]
     );
 
-    // Implement PR stock movements:
+    // Apply each movement once, even when the agency uses several stock areas.
+    const [stocks] = await connection.query(
+      `SELECT id, product_id, stock_area_id, quantity FROM stock
+       WHERE agency_id = ? AND product_id IN (?, ?)
+       ORDER BY quantity DESC, id FOR UPDATE`,
+      [agencyId, normalPrId, defectivePrId]
+    );
+    const move = async (stock, delta) => {
+      await connection.query(
+        `UPDATE stock SET quantity = GREATEST(COALESCE(quantity,0) + ?, 0),
+           system_quantity = GREATEST(COALESCE(system_quantity,0) + ?, 0),
+           updated_at = NOW() WHERE id = ? AND agency_id = ?`,
+        [delta, delta, stock.id, agencyId]
+      );
+      await connection.query(
+        `INSERT INTO stock_transactions
+         (agency_id, product_id, stock_area_id, quantity, type, stock_from, isApproved, is_defective, created_by, reference_id)
+         VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
+        [agencyId, stock.product_id, stock.stock_area_id, Math.abs(delta),
+          delta > 0 ? "ADJUSTMENT_ADD" : "ADJUSTMENT_SUBTRACT",
+          delta > 0 ? "default" : "godown", delta > 0 ? 1 : 0, req.user.id, result.insertId]
+      );
+    };
     if (transactionType === "REPLACEMENT") {
-      // Customer brings defective PR: Defective PR stock increases, Normal PR decreases
-      await connection.query(
-        "UPDATE stock SET quantity = quantity + ?, updated_at = NOW() WHERE product_id = ? AND agency_id = ?",
-        [moveQty, defectivePrId, agencyId]
-      );
-      await connection.query(
-        "UPDATE stock SET quantity = GREATEST(quantity - ?, 0), updated_at = NOW() WHERE product_id = ? AND agency_id = ?",
-        [moveQty, normalPrId, agencyId]
-      );
-
-      // Record in stock_transactions
-      await connection.query(
-        `INSERT INTO stock_transactions (agency_id, product_id, stock_area_id, quantity, type, stock_from, isApproved, is_defective, created_by)
-         VALUES (?, ?, 1, ?, 'CUSTOMER_RETURN', 'customer', 1, 1, ?)`,
-        [agencyId, defectivePrId, moveQty, req.user.id]
-      );
-      await connection.query(
-        `INSERT INTO stock_transactions (agency_id, product_id, stock_area_id, quantity, type, stock_from, isApproved, is_defective, created_by)
-         VALUES (?, ?, 1, ?, 'PURCHASE_RETURN', 'godown', 1, 0, ?)`,
-        [agencyId, normalPrId, moveQty, req.user.id]
-      );
-    } else {
-      // Normal Penalty / Lost PR: Normal PR stock decreases because a new one is issued
-      await connection.query(
-        "UPDATE stock SET quantity = GREATEST(quantity - ?, 0), updated_at = NOW() WHERE product_id = ? AND agency_id = ?",
-        [moveQty, normalPrId, agencyId]
-      );
-      await connection.query(
-        `INSERT INTO stock_transactions (agency_id, product_id, stock_area_id, quantity, type, stock_from, isApproved, is_defective, created_by)
-         VALUES (?, ?, 1, ?, 'PURCHASE_RETURN', 'godown', 1, 0, ?)`,
-        [agencyId, normalPrId, moveQty, req.user.id]
-      );
+      await move(stocks.find(row => Number(row.product_id) === defectivePrId), moveQty);
+    }
+    const normal = stocks.filter(row => Number(row.product_id) === normalPrId);
+    let remaining = moveQty;
+    for (const row of normal) {
+      const qty = row === normal.at(-1) ? remaining : Math.min(remaining, Math.max(0, Number(row.quantity)));
+      if (qty > 0) await move(row, -qty);
+      remaining -= qty;
+      if (!remaining) break;
     }
 
     await connection.commit();

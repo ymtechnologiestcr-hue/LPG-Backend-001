@@ -3,12 +3,98 @@ import db from "../config/db.js";
 let migrated = false;
 let migrationPromise = null;
 
+// Apply before legacy data migrations. Older installations can already have
+// either register and may have no purchase invoice uploads yet.
+export const ensureWorkflowSchema = async (executor = db) => {
+  // --- Req 8: Pre Delivery Check (PDC) Register ---
+  await executor.query(`
+    CREATE TABLE IF NOT EXISTS pdc_registers (
+      id INT AUTO_INCREMENT PRIMARY KEY,
+      agency_id INT NOT NULL,
+      check_date DATE NOT NULL,
+      vehicle_number VARCHAR(50) NULL,
+      deliveryman_signature VARCHAR(150) NULL,
+      driver_id INT NULL,
+      driver_name VARCHAR(150) NULL,
+      product_id INT NULL,
+      category_name VARCHAR(150) NULL,
+      trip_no VARCHAR(40) NOT NULL,
+      cylinder_count INT NOT NULL DEFAULT 0,
+      weight_check ENUM('OK','NOT_OK') NOT NULL DEFAULT 'OK',
+      seal_ok ENUM('OK','NOT_OK') NOT NULL DEFAULT 'OK',
+      bung_leak ENUM('NO','YES') NOT NULL DEFAULT 'NO',
+      body_leak ENUM('NO','YES') NOT NULL DEFAULT 'NO',
+      st_due ENUM('NO','YES') NOT NULL DEFAULT 'NO',
+      remarks TEXT NULL,
+      created_by INT NULL,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+      INDEX idx_pdc_agency_date (agency_id, check_date)
+    )
+  `);
+
+  // --- Req 9: Statistical Quality Check (SQC) Register ---
+  await executor.query(`
+    CREATE TABLE IF NOT EXISTS sqc_registers (
+      id INT AUTO_INCREMENT PRIMARY KEY,
+      agency_id INT NOT NULL,
+      load_id INT NULL,
+      trip_id INT NULL,
+      product_id INT NULL,
+      check_date DATE NOT NULL,
+      truck_number VARCHAR(50) NULL,
+      driver_name VARCHAR(150) NULL,
+      invoice_number VARCHAR(100) NULL,
+      invoice_date DATE NULL,
+      total_quantity INT NULL,
+      drawn_by VARCHAR(150) NULL,
+      serial_number VARCHAR(100) NULL,
+      test_date VARCHAR(50) NULL,
+      presence_of_seal ENUM('YES','NO') NOT NULL DEFAULT 'YES',
+      bung_leak ENUM('NO','YES') NOT NULL DEFAULT 'NO',
+      body_leak ENUM('NO','YES') NOT NULL DEFAULT 'NO',
+      gross_weight DECIMAL(8,2) NULL,
+      tare_weight DECIMAL(8,2) NULL,
+      net_weight DECIMAL(8,2) NULL,
+      remarks TEXT NULL,
+      created_by INT NULL,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+      INDEX idx_sqc_agency_date (agency_id, check_date),
+      INDEX idx_sqc_load (load_id)
+    )
+  `);
+
+  const additions = [
+    ["sales", "transportation_cash", "TINYINT(1) NOT NULL DEFAULT 0"],
+    ["purchase_load_items", "purchase_amount", "DECIMAL(12,2) NULL"],
+    ["purchase_loads", "invoice_number", "VARCHAR(100) NULL"],
+    ["pdc_registers", "deliveryman_signature", "VARCHAR(150) NULL"],
+    ["sqc_registers", "driver_name", "VARCHAR(150) NULL"],
+  ];
+  const [columns] = await executor.query(
+    `SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN (?)`,
+    [additions.map(([table]) => table)]
+  );
+  for (const [table, name, definition] of additions) {
+    const existing = columns.filter(c => c.TABLE_NAME === table);
+    if (!existing.length || existing.some(c => c.COLUMN_NAME === name)) continue;
+    try {
+      await executor.query("ALTER TABLE ?? ADD COLUMN ?? " + definition, [table, name]);
+    } catch (error) {
+      if (error.code !== "ER_DUP_FIELDNAME") throw error;
+    }
+  }
+};
+
 export const ensureSchemaUpdated = async (executor = db) => {
   if (migrated) return;
   if (migrationPromise) return migrationPromise;
 
   migrationPromise = (async () => {
     try {
+      await ensureWorkflowSchema(executor);
       // 1. Modify sales payment_method enum to include 'CREDIT' only if not already present
       try {
         const [enumCol] = await executor.query(`
@@ -698,63 +784,6 @@ export const ensureSchemaUpdated = async (executor = db) => {
           INDEX idx_def_det_agency (agency_id, created_at),
           INDEX idx_def_det_st (stock_transaction_id),
           INDEX idx_def_det_ref (reference_id)
-        )
-      `);
-
-      // --- Req 8: Pre Delivery Check (PDC) Register ---
-      await executor.query(`
-        CREATE TABLE IF NOT EXISTS pdc_registers (
-          id INT AUTO_INCREMENT PRIMARY KEY,
-          agency_id INT NOT NULL,
-          check_date DATE NOT NULL,
-          vehicle_number VARCHAR(50) NULL,
-          driver_id INT NULL,
-          driver_name VARCHAR(150) NULL,
-          product_id INT NULL,
-          category_name VARCHAR(150) NULL,
-          trip_no VARCHAR(40) NOT NULL,
-          cylinder_count INT NOT NULL DEFAULT 0,
-          weight_check ENUM('OK','NOT_OK') NOT NULL DEFAULT 'OK',
-          seal_ok ENUM('OK','NOT_OK') NOT NULL DEFAULT 'OK',
-          bung_leak ENUM('NO','YES') NOT NULL DEFAULT 'NO',
-          body_leak ENUM('NO','YES') NOT NULL DEFAULT 'NO',
-          st_due ENUM('NO','YES') NOT NULL DEFAULT 'NO',
-          remarks TEXT NULL,
-          created_by INT NULL,
-          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-          INDEX idx_pdc_agency_date (agency_id, check_date)
-        )
-      `);
-
-      // --- Req 9: Statistical Quality Check (SQC) Register ---
-      await executor.query(`
-        CREATE TABLE IF NOT EXISTS sqc_registers (
-          id INT AUTO_INCREMENT PRIMARY KEY,
-          agency_id INT NOT NULL,
-          load_id INT NULL,
-          trip_id INT NULL,
-          product_id INT NULL,
-          check_date DATE NOT NULL,
-          truck_number VARCHAR(50) NULL,
-          invoice_number VARCHAR(100) NULL,
-          invoice_date DATE NULL,
-          total_quantity INT NULL,
-          drawn_by VARCHAR(150) NULL,
-          serial_number VARCHAR(100) NULL,
-          test_date VARCHAR(50) NULL,
-          presence_of_seal ENUM('YES','NO') NOT NULL DEFAULT 'YES',
-          bung_leak ENUM('NO','YES') NOT NULL DEFAULT 'NO',
-          body_leak ENUM('NO','YES') NOT NULL DEFAULT 'NO',
-          gross_weight DECIMAL(8,2) NULL,
-          tare_weight DECIMAL(8,2) NULL,
-          net_weight DECIMAL(8,2) NULL,
-          remarks TEXT NULL,
-          created_by INT NULL,
-          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-          INDEX idx_sqc_agency_date (agency_id, check_date),
-          INDEX idx_sqc_load (load_id)
         )
       `);
 

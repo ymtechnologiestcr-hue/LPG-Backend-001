@@ -9,10 +9,11 @@ export const createExpense = async (req, res) => {
       category,
       description = null,
       amount,
-      createdBy,
+      createdBy: submittedBy,
       billUrl = null,
     } = req.body || {};
 
+    const createdBy = req.user.role === "GODOWN_MANAGER" ? req.user.id : submittedBy;
     if (!category || amount === undefined || amount === null || !createdBy) {
       return res.status(400).json({
         success: false,
@@ -80,6 +81,10 @@ export const getExpensesDashboard = async (req, res) => {
 
     const filters = [`e.agency_id = ?`];
     const params = [agencyId];
+    if (req.query.mine === "true") {
+      filters.push("e.created_by = ?");
+      params.push(req.user.id);
+    }
 
     if (search) {
       filters.push(`

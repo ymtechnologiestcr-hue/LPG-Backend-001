@@ -1,3 +1,4 @@
+import { iocAmountSql } from "../utils/onlineAmounts.js";
 import db from "../config/db.js";
 import { toIstSql } from "../utils/sqlTimezone.js";
 
@@ -357,7 +358,7 @@ export const getCashierTotalCollectionReport = async (req, res) => {
       WHERE sh.agency_id = ?
         AND COALESCE(sh.settled_at, sh.created_at) BETWEEN ? AND ?
         AND sh.status = 'SETTLED'
-        AND (s.payment_method = 'CASH' OR (s.payment_method IS NULL AND sh.method = 'CASH'))
+        AND (s.transportation_cash = 1 OR s.payment_method = 'CASH' OR (s.payment_method IS NULL AND sh.method = 'CASH'))
       ORDER BY COALESCE(sh.settled_at, sh.created_at) DESC
       `,
       [agencyId, start, end]
@@ -396,6 +397,7 @@ export const getCashierTotalCollectionReport = async (req, res) => {
       WHERE sh.agency_id = ?
         AND COALESCE(sh.settled_at, sh.created_at) BETWEEN ? AND ?
         AND sh.status = 'SETTLED'
+        AND COALESCE(s.transportation_cash, 0) = 0
         AND (s.payment_method IN ('UPI', 'ONLINE') OR sh.method IN ('UPI', 'ONLINE', 'CARD'))
       ORDER BY COALESCE(sh.settled_at, sh.created_at) DESC
       `,
@@ -426,7 +428,7 @@ export const getCashierTotalCollectionReport = async (req, res) => {
         COALESCE(du.name, 'Direct Booking') AS driver_name,
         COALESCE(cu.name, 'Online Customer') AS customer_name,
         COALESCE(cu.consumer_number, '-') AS consumer_number,
-        s.total_amount
+        IF(s.payment_method = 'ONLINE', ${iocAmountSql}, s.total_amount) AS total_amount
       FROM sales s
       LEFT JOIN users cu ON cu.id = s.customer_id
       LEFT JOIN drivers d ON d.id = s.driver_id

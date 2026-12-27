@@ -1,3 +1,4 @@
+import { iocAmountSql } from "../utils/onlineAmounts.js";
 import db from "../config/db.js";
 import {
   getAgencyProductFilterParams,
@@ -2174,10 +2175,10 @@ export const getOwnerCashFlowReport = async (req, res) => {
 
     const [onlineInflowRows] = await connection.query(
       `
-      SELECT COALESCE(SUM(total_amount), 0) AS total
-      FROM sales
-      WHERE agency_id = ? AND status = 'DELIVERED' AND payment_method = 'ONLINE'
-        AND created_at BETWEEN ? AND ?
+      SELECT COALESCE(SUM(${iocAmountSql}), 0) AS total
+      FROM sales s
+      WHERE s.agency_id = ? AND s.status = 'DELIVERED' AND s.payment_method = 'ONLINE'
+        AND s.created_at BETWEEN ? AND ?
       `,
       [agencyId, start, end]
     );

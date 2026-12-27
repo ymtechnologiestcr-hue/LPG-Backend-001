@@ -246,6 +246,8 @@ CREATE TABLE sales (
   customer_id integer REFERENCES customers (id) ON DELETE CASCADE DEFAULT NULL,
   driver_id integer REFERENCES drivers (id) DEFAULT NULL,
   total_amount decimal(10,2) DEFAULT NULL,
+  transportation_charge decimal(10,2) NOT NULL DEFAULT 0.00,
+  transportation_charge_tax decimal(10,2) NOT NULL DEFAULT 0.00,
   payment_method varchar(50) CHECK (payment_method IN ('CASH','ONLINE','UPI','PART_PAYMENT')) DEFAULT NULL,
   status varchar(50) CHECK (status IN ('PENDING','ASSIGNED','DELIVERED','CANCELLED')) DEFAULT NULL,
   created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP,

@@ -83,7 +83,8 @@ export const getGodownVisibleProductFilter = (
 ) => `(
   COALESCE(${productAlias}.is_office_only, 0) = 0
   AND COALESCE(${categoryAlias}.is_office_only, 0) = 0
-  AND UPPER(TRIM(COALESCE(${categoryAlias}.name, ''))) NOT IN ('NFRA', 'NFR')
+  AND UPPER(TRIM(COALESCE(${categoryAlias}.name, ''))) NOT IN ('NFRA', 'NFR', 'PRESSURE REGULATOR')
+  AND UPPER(TRIM(COALESCE(${productAlias}.name, ''))) NOT IN ('NORMAL PR', 'DEFECTIVE PR', 'PR STOCK', 'DEFECTIVE PR STOCK', 'PRESSURE REGULATOR')
 )`;
 
 /**

@@ -1,3 +1,4 @@
+import { iocAmountSql } from "../utils/onlineAmounts.js";
 import db from "../config/db.js";
 import {
   getAgencyProductFilterParams,
@@ -531,7 +532,7 @@ const getCashLedger = async (connection, makeDateCond, agency_id) => {
     // All ONLINE sales appear in the Online column
     db.query(
       `SELECT
-         COALESCE(SUM(s.total_amount), 0) AS online,
+         COALESCE(SUM(${iocAmountSql}), 0) AS online,
          COUNT(*) AS cnt
        FROM sales s
        WHERE s.payment_method = 'ONLINE'
@@ -991,11 +992,11 @@ export const getCashierDashboard = async (req, res) => {
         SELECT
           d.id AS driver_id,
           u.name AS driverName,
-          COALESCE(SUM(CASE WHEN (s.payment_method = 'CASH' OR (s.payment_method IS NULL AND sh.method = 'CASH')) AND sh.status = 'ASSIGNED' THEN sh.amount ELSE 0 END), 0) AS cashAssigned,
-          COALESCE(SUM(CASE WHEN (s.payment_method IN ('UPI', 'ONLINE') OR sh.method IN ('UPI', 'ONLINE', 'CARD')) AND sh.status = 'ASSIGNED' THEN sh.amount ELSE 0 END), 0) AS upiAssigned,
+          COALESCE(SUM(CASE WHEN (s.payment_method = 'CASH' OR s.transportation_cash = 1 OR (s.payment_method IS NULL AND sh.method = 'CASH')) AND sh.status = 'ASSIGNED' THEN sh.amount ELSE 0 END), 0) AS cashAssigned,
+          COALESCE(SUM(CASE WHEN (COALESCE(s.transportation_cash, 0) = 0 AND (s.payment_method IN ('UPI', 'ONLINE') OR sh.method IN ('UPI', 'ONLINE', 'CARD'))) AND sh.status = 'ASSIGNED' THEN sh.amount ELSE 0 END), 0) AS upiAssigned,
           COALESCE(SUM(CASE WHEN sh.status = 'ASSIGNED' THEN sh.amount ELSE 0 END), 0) AS totalAssigned,
-          COALESCE(SUM(CASE WHEN (s.payment_method = 'CASH' OR (s.payment_method IS NULL AND sh.method = 'CASH')) AND sh.status = 'PENDING' THEN sh.amount ELSE 0 END), 0) AS cashPending,
-          COALESCE(SUM(CASE WHEN (s.payment_method IN ('UPI', 'ONLINE') OR sh.method IN ('UPI', 'ONLINE', 'CARD')) AND sh.status = 'PENDING' THEN sh.amount ELSE 0 END), 0) AS upiPending,
+          COALESCE(SUM(CASE WHEN (s.payment_method = 'CASH' OR s.transportation_cash = 1 OR (s.payment_method IS NULL AND sh.method = 'CASH')) AND sh.status = 'PENDING' THEN sh.amount ELSE 0 END), 0) AS cashPending,
+          COALESCE(SUM(CASE WHEN (COALESCE(s.transportation_cash, 0) = 0 AND (s.payment_method IN ('UPI', 'ONLINE') OR sh.method IN ('UPI', 'ONLINE', 'CARD'))) AND sh.status = 'PENDING' THEN sh.amount ELSE 0 END), 0) AS upiPending,
           COALESCE(SUM(CASE WHEN sh.status = 'PENDING' THEN sh.amount ELSE 0 END), 0) AS totalPending,
           COALESCE(SUM(CASE WHEN sh.status = 'SETTLED' THEN sh.amount ELSE 0 END), 0) AS totalSettled,
           CASE
@@ -1351,8 +1352,8 @@ export const getCashierDriverCollections = async (req, res) => {
         ), 0) AS totalCylinders,
         -- cash/upi collected: based on the original sale's payment method.
         -- This ensures that even if a driver settles CASH via UPI, the collected stats remain true to the source.
-        COALESCE(SUM(CASE WHEN (s.payment_method = 'CASH' OR (s.payment_method IS NULL AND sh.method = 'CASH')) THEN sh.amount ELSE 0 END), 0) AS cashCollected,
-        COALESCE(SUM(CASE WHEN (s.payment_method IN ('UPI', 'ONLINE') OR (s.payment_method IS NULL AND sh.method IN ('UPI', 'ONLINE', 'CARD'))) THEN sh.amount ELSE 0 END), 0) AS upiCollected,
+        COALESCE(SUM(CASE WHEN (s.payment_method = 'CASH' OR s.transportation_cash = 1 OR (s.payment_method IS NULL AND sh.method = 'CASH')) THEN sh.amount ELSE 0 END), 0) AS cashCollected,
+        COALESCE(SUM(CASE WHEN (COALESCE(s.transportation_cash, 0) = 0 AND (s.payment_method IN ('UPI', 'ONLINE') OR (s.payment_method IS NULL AND sh.method IN ('UPI', 'ONLINE', 'CARD')))) THEN sh.amount ELSE 0 END), 0) AS upiCollected,
         -- total collected = ALL statuses (ASSIGNED + PENDING + SETTLED)
         COALESCE(SUM(sh.amount), 0) AS totalCollected,
         COALESCE(SUM(CASE WHEN sh.status = 'ASSIGNED' THEN sh.amount ELSE 0 END), 0) AS totalAssigned,
@@ -3925,7 +3926,7 @@ export const getCashOutExpenseRequests = async (req, res) => {
         COALESCE(SUM(CASE WHEN e.status = 'APPROVED' AND DATE(e.created_at) = CURDATE() THEN e.amount ELSE 0 END), 0) AS approvedToday
       FROM expenses e
       INNER JOIN users u ON u.id = e.created_by
-      WHERE u.role = 'PURCHASE_MANAGER' AND e.agency_id = ?
+      WHERE u.role IN ('PURCHASE_MANAGER', 'GODOWN_MANAGER') AND e.agency_id = ?
       `,
       [req.user.agency_id],
     );
@@ -3941,6 +3942,7 @@ export const getCashOutExpenseRequests = async (req, res) => {
         e.status,
         e.created_at,
         u.name AS created_by_name,
+        u.role AS created_by_role,
         pt.id AS trip_id,
         pt.odometer_reading,
         pt.end_odometer_reading,
@@ -3951,7 +3953,7 @@ export const getCashOutExpenseRequests = async (req, res) => {
       FROM expenses e
       INNER JOIN users u ON u.id = e.created_by
       ${purchaseExpenseTripJoin}
-      WHERE u.role = 'PURCHASE_MANAGER'
+      WHERE u.role IN ('PURCHASE_MANAGER', 'GODOWN_MANAGER')
         AND e.status = 'PENDING'
         AND e.agency_id = ?
       ORDER BY e.created_at DESC, e.id DESC
@@ -3974,6 +3976,7 @@ export const getCashOutExpenseRequests = async (req, res) => {
         status: row.status,
         createdAt: row.created_at,
         createdByName: row.created_by_name,
+        createdByRole: row.created_by_role,
         tripId: row.trip_id,
         startOdometerReading: Number(row.odometer_reading || 0),
         endOdometerReading: row.end_odometer_reading
@@ -4045,7 +4048,7 @@ export const reviewCashOutExpenseRequest = async (req, res) => {
       FROM expenses e
       INNER JOIN users u ON u.id = e.created_by
       WHERE e.id = ?
-        AND u.role = 'PURCHASE_MANAGER'
+        AND u.role IN ('PURCHASE_MANAGER', 'GODOWN_MANAGER')
         AND e.agency_id = ?
       LIMIT 1
       `,
@@ -4768,7 +4771,7 @@ export const getCashFlowEntriesByDate = async (req, res) => {
         'Online Sale (IOC)' as expense_name,
         'Online Sale' as category,
         s.id as reference_id,
-        s.total_amount as amount,
+        ${iocAmountSql} as amount,
         'ONLINE' as payment_mode,
         'IN' as direction,
         COALESCE(s.delivered_at, s.created_at) as timestamp,

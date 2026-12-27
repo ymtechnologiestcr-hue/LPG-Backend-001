@@ -1,3 +1,4 @@
+import { iocAmountSql } from "../utils/onlineAmounts.js";
 import db from "../config/db.js";
 import { getDriverCarryForward } from "../utils/driverCarryForward.js";
 import {
@@ -1321,6 +1322,7 @@ export const markSaleAsDelivered = async (req, res) => {
       const transportationTaxRate = productRows[0]?.type === "COMMERCIAL" ? 0.18 : 0.05;
       const transportationChargeTax = Math.round(transportationCharge * transportationTaxRate * 100) / 100;
       const totalTransportationCost = transportationCharge + transportationChargeTax;
+      const transportCash = normalizedPaymentMethod === "ONLINE" && req.body.transportation_cash === true;
       const updatedPending =
         Number(sale.pending_amount || 0) +
         (isCredit ? totalTransportationCost : 0);
@@ -1338,6 +1340,7 @@ export const markSaleAsDelivered = async (req, res) => {
         SET total_amount = COALESCE(total_amount, 0) + ?,
             transportation_charge = COALESCE(transportation_charge, 0) + ?,
             transportation_charge_tax = COALESCE(transportation_charge_tax, 0) + ?,
+            transportation_cash = ?,
             pending_amount = ?,
             amount_received = ?,
             credit_status = ?
@@ -1347,6 +1350,7 @@ export const markSaleAsDelivered = async (req, res) => {
           totalTransportationCost,
           transportationCharge,
           transportationChargeTax,
+          transportCash ? 1 : 0,
           updatedPending,
           updatedReceived,
           updatedCreditStatus,
@@ -1356,7 +1360,7 @@ export const markSaleAsDelivered = async (req, res) => {
 
       if (!isCredit) {
         const paymentMode = normalizedPaymentMethod === "ONLINE"
-          ? "CARD"
+          ? (transportCash ? "CASH" : "CARD")
           : normalizedPaymentMethod;
         const [paymentResult] = await connection.execute(
           `
@@ -1366,7 +1370,7 @@ export const markSaleAsDelivered = async (req, res) => {
           [sale.agency_id, numericSaleId, totalTransportationCost, paymentMode],
         );
 
-        if (["CASH", "UPI"].includes(normalizedPaymentMethod)) {
+        if (["CASH", "UPI"].includes(paymentMode)) {
           await connection.execute(
             `
             INSERT INTO settlement_history
@@ -1378,7 +1382,7 @@ export const markSaleAsDelivered = async (req, res) => {
               sale.driver_id,
               numericSaleId,
               paymentResult.insertId,
-              normalizedPaymentMethod,
+              paymentMode,
               totalTransportationCost,
             ],
           );
@@ -2017,13 +2021,9 @@ export const createDriverSale = async (req, res) => {
     const unitPrice = Number(selectedProduct.price || 0);
     const effectiveUnitPrice = isZeroValueReplacement ? 0 : unitPrice;
     const effectiveTransportationCharge = isZeroValueReplacement ? 0 : transportationCharge;
-    const baseAmount = isZeroValueReplacement
-      ? 0
-      : String(payment_method).toUpperCase() === "ONLINE"
-        ? requestedAmount
-        : unitPrice > 0
-          ? unitPrice * numericQuantity
-          : requestedAmount;
+    const baseAmount = isZeroValueReplacement ? 0 : unitPrice > 0 ? unitPrice * numericQuantity : requestedAmount;
+    const transportCash = payment_method === "ONLINE" && effectiveTransportationCharge > 0 &&
+      req.body.transportation_cash === true;
     const transportationTaxRate = selectedProduct.type === "COMMERCIAL" ? 0.18 : 0.05;
     const transportationChargeTax = isZeroValueReplacement
       ? 0
@@ -2050,6 +2050,7 @@ export const createDriverSale = async (req, res) => {
         total_amount,
         transportation_charge,
         transportation_charge_tax,
+        transportation_cash,
         payment_method,
         status,
         created_at,
@@ -2059,7 +2060,7 @@ export const createDriverSale = async (req, res) => {
         pending_amount,
         credit_status
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'DELIVERED', NOW(), NOW(), NOW(), ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'DELIVERED', NOW(), NOW(), NOW(), ?, ?, ?)
       `,
       [
         agencyId,
@@ -2073,6 +2074,7 @@ export const createDriverSale = async (req, res) => {
         finalAmount,
         effectiveTransportationCharge,
         transportationChargeTax,
+        transportCash ? 1 : 0,
         payment_method,
         initialReceived,
         initialPending,
@@ -2179,12 +2181,22 @@ export const createDriverSale = async (req, res) => {
       )
       VALUES (?, ?, ?, ?, ?, 'DRIVER')
       `,
-      [agencyId, saleId, finalAmount, paymentMethodForPayments, paymentStatus],
+      [agencyId, saleId, transportCash ? baseAmount : finalAmount, paymentMethodForPayments, paymentStatus],
     );
 
-    const paymentId = paymentInsertResult.insertId;
+    let paymentId = paymentInsertResult.insertId;
+    const collectedAmount = transportCash ? effectiveTransportationCharge + transportationChargeTax : finalAmount;
+    const collectionMethod = transportCash ? "CASH" : payment_method;
+    if (transportCash) {
+      const [cashPayment] = await connection.execute(
+        `INSERT INTO payments (agency_id, sale_id, amount, method, status, type)
+         VALUES (?, ?, ?, 'CASH', 'SUCCESS', 'DRIVER')`,
+        [agencyId, saleId, collectedAmount]
+      );
+      paymentId = cashPayment.insertId;
+    }
 
-    if (!isZeroValueReplacement && finalAmount > 0 && (payment_method === "CASH" || payment_method === "UPI")) {
+    if (!isZeroValueReplacement && collectedAmount > 0 && ["CASH", "UPI"].includes(collectionMethod)) {
       await connection.execute(
         `
         INSERT INTO settlement_history
@@ -2200,7 +2212,7 @@ export const createDriverSale = async (req, res) => {
         )
         VALUES (?, ?, ?, ?, ?, ?, 'ASSIGNED', NOW())
         `,
-        [agencyId, numericDriverId, saleId, paymentId, payment_method, finalAmount],
+        [agencyId, numericDriverId, saleId, paymentId, collectionMethod, collectedAmount],
       );
     }
 
@@ -2745,7 +2757,7 @@ export const getDriverCollectionSummary = async (req, res) => {
         sh.sale_id,
         sh.payment_id,
         sh.method,
-        s.payment_method AS original_method,
+        IF(s.transportation_cash = 1, 'CASH', s.payment_method) AS original_method,
         sh.amount,
         sh.status,
         sh.created_at,
@@ -2767,7 +2779,7 @@ export const getDriverCollectionSummary = async (req, res) => {
         sh.sale_id,
         sh.payment_id,
         sh.method,
-        s.payment_method AS original_method,
+        IF(s.transportation_cash = 1, 'CASH', s.payment_method) AS original_method,
         sh.amount,
         sh.status,
         sh.created_at,
@@ -2790,7 +2802,7 @@ export const getDriverCollectionSummary = async (req, res) => {
         sh.sale_id,
         sh.payment_id,
         sh.method,
-        s.payment_method AS original_method,
+        IF(s.transportation_cash = 1, 'CASH', s.payment_method) AS original_method,
         sh.amount,
         sh.status,
         sh.created_at,
@@ -2979,7 +2991,7 @@ export const settleDriverCollectionsByMethod = async (req, res) => {
       WHERE sh.driver_id = ?
         AND sh.status = 'ASSIGNED'
         AND DATE(sh.created_at) <= CURDATE()
-      ORDER BY (CASE WHEN (s.payment_method = ? OR (s.payment_method IS NULL AND sh.method = ?)) THEN 0 ELSE 1 END), sh.created_at ASC
+      ORDER BY (CASE WHEN (IF(s.transportation_cash = 1, 'CASH', s.payment_method) = ? OR (s.payment_method IS NULL AND sh.method = ?)) THEN 0 ELSE 1 END), sh.created_at ASC
       FOR UPDATE
       `,
       [driverId, method, method],
@@ -3484,8 +3496,8 @@ export const getDriverCollectionHistory = async (req, res) => {
       const [summaryRows] = await db.execute(
         `
         SELECT
-          COALESCE(SUM(CASE WHEN (s.payment_method = 'CASH' OR (s.payment_method IS NULL AND sh.method = 'CASH')) THEN sh.amount ELSE 0 END), 0) AS cash_amount,
-          COALESCE(SUM(CASE WHEN (s.payment_method IN ('UPI', 'ONLINE') OR sh.method IN ('UPI', 'ONLINE')) THEN sh.amount ELSE 0 END), 0) AS upi_amount
+          COALESCE(SUM(CASE WHEN (s.transportation_cash = 1 OR s.payment_method = 'CASH' OR (s.payment_method IS NULL AND sh.method = 'CASH')) THEN sh.amount ELSE 0 END), 0) AS cash_amount,
+          COALESCE(SUM(CASE WHEN COALESCE(s.transportation_cash, 0) = 0 AND (s.payment_method IN ('UPI', 'ONLINE') OR sh.method IN ('UPI', 'ONLINE')) THEN sh.amount ELSE 0 END), 0) AS upi_amount
         FROM settlement_history sh
         LEFT JOIN sales s ON s.id = sh.sale_id
         WHERE sh.driver_id = ?
@@ -3514,7 +3526,9 @@ export const getDriverCollectionHistory = async (req, res) => {
           sh.id,
           sh.sale_id,
           sh.amount,
+          COALESCE(s.transportation_cash, 0) AS transport_only,
           CASE 
+            WHEN s.transportation_cash = 1 THEN 'CASH'
             WHEN s.payment_method IN ('UPI', 'ONLINE') THEN s.payment_method
             WHEN sh.method IN ('UPI', 'ONLINE', 'CARD') THEN sh.method
             ELSE 'CASH'
@@ -3535,18 +3549,18 @@ export const getDriverCollectionHistory = async (req, res) => {
         WHERE sh.driver_id = ?
           AND sh.status IN ('SETTLED', 'PENDING', 'ASSIGNED')
           AND DATE(sh.created_at) = ?
-        GROUP BY sh.id, sh.sale_id, sh.amount, sh.method, s.payment_method, sh.status, sh.created_at, u.name, u.phone, u.consumer_number
+        GROUP BY sh.id, sh.sale_id, sh.amount, sh.method, s.payment_method, s.transportation_cash, sh.status, sh.created_at, u.name, u.phone, u.consumer_number
         ORDER BY sh.created_at DESC, sh.id DESC
         `,
         [numericDriverId, collectionDate],
       );
 
-      // Fetch ONLINE and CREDIT sales on this date that have NO settlement_history entry (Req 12)
+      // Split transport has a cash settlement. Show the online cylinder payment separately.
       const [onlineSaleRows] = await db.execute(
         `
         SELECT
           s.id AS sale_id,
-          s.total_amount AS amount,
+          IF(s.payment_method = 'ONLINE', ${iocAmountSql}, s.total_amount) AS amount,
           s.payment_method AS payment_mode,
           COALESCE(s.credit_status, 'PENDING') AS settlement_history_status,
           COALESCE(s.delivered_at, s.created_at) AS created_at,
@@ -3564,7 +3578,7 @@ export const getDriverCollectionHistory = async (req, res) => {
           AND s.status = 'DELIVERED'
           AND s.payment_method IN ('ONLINE', 'CREDIT')
           AND DATE(COALESCE(s.delivered_at, s.created_at)) = ?
-          AND NOT EXISTS (SELECT 1 FROM settlement_history sh3 WHERE sh3.sale_id = s.id)
+          AND (s.transportation_cash = 1 OR NOT EXISTS (SELECT 1 FROM settlement_history sh3 WHERE sh3.sale_id = s.id))
         GROUP BY s.id, s.total_amount, s.payment_method, s.credit_status, s.delivered_at, s.created_at, u.name, u.phone, u.consumer_number
         ORDER BY COALESCE(s.delivered_at, s.created_at) DESC, s.id DESC
         `,
@@ -3615,6 +3629,7 @@ export const getDriverCollectionHistory = async (req, res) => {
       // Aggregate consolidated item-wise breakdown for this collection
       const itemMap = new Map();
       for (const row of allTransactionRows) {
+        if (row.transport_only) continue;
         const itemsList = saleItemsMap[row.sale_id] || [];
         if (itemsList.length > 0) {
           for (const it of itemsList) {
@@ -3656,7 +3671,7 @@ export const getDriverCollectionHistory = async (req, res) => {
         const modeUpper = String(row.payment_mode || "").toUpperCase();
         const isCredit = modeUpper === "CREDIT";
         const isOnline = ["UPI", "ONLINE", "CARD", "NET_BANKING"].includes(modeUpper);
-        const itemsList = saleItemsMap[row.sale_id] || [];
+        const itemsList = row.transport_only ? [] : saleItemsMap[row.sale_id] || [];
         return {
           saleId: Number(row.sale_id),
           customerName: row.customer_name || "Unknown Customer",
@@ -3666,9 +3681,9 @@ export const getDriverCollectionHistory = async (req, res) => {
           paymentMode: row.payment_mode || "N/A",
           isOnline,
           isCredit,
-          domQty: Number(row.dom_qty || 0),
-          comQty: Number(row.com_qty || 0),
-          itemsQty: Number(row.items_qty || 0),
+          domQty: row.transport_only ? 0 : Number(row.dom_qty || 0),
+          comQty: row.transport_only ? 0 : Number(row.com_qty || 0),
+          itemsQty: row.transport_only ? 0 : Number(row.items_qty || 0),
           deliveredAt: row.created_at,
           status: row.settlement_history_status || (cashierStatus === "SETTLED" ? "APPROVED" : "PENDING_APPROVAL"),
           items: itemsList,
@@ -4788,9 +4803,7 @@ export const correctDriverSalePaymentMode = async (req, res) => {
     const transportationCharge = Number(sale.transportation_charge || 0);
     const taxRate = saleItemRows[0]?.product_type === "COMMERCIAL" ? 0.18 : 0.05;
     const transportationChargeTax = Math.round(transportationCharge * taxRate * 100) / 100;
-    const correctedTotal = requestedMethod === "ONLINE"
-      ? transportationCharge + transportationChargeTax
-      : cylinderAmount + transportationCharge + transportationChargeTax;
+    const correctedTotal = cylinderAmount + transportationCharge + transportationChargeTax;
 
     const isCredit = requestedMethod === "CREDIT";
     const paymentRecordMethod = requestedMethod === "ONLINE"
@@ -4802,6 +4815,7 @@ export const correctDriverSalePaymentMode = async (req, res) => {
     await connection.execute(
       `UPDATE sales
        SET payment_method = ?,
+           transportation_cash = 0,
            total_amount = ?,
            transportation_charge_tax = ?,
            amount_received = ?,

@@ -1,6 +1,6 @@
 import db from "../config/db.js";
 import { resolvePublicMediaUrl } from "../utils/mediaUrl.js";
-import { syncTodaySnapshotWithLiveStock } from "../utils/stockLedger.js";
+import { ensureDailyStockTable, syncTodaySnapshotWithLiveStock } from "../utils/stockLedger.js";
 
 const DEFAULT_STOCK_AREA_ID = 1;
 
@@ -173,6 +173,10 @@ const consumeSystemEmptyStock = async (connection, productId, requiredQty, agenc
 
     remaining -= deductQty;
   }
+
+  // Do not hide a shortage by clamping it away. The caller records it on
+  // the matching dispatch item, separate from physical and system balances.
+  return remaining;
 };
 
 // Deduct physical defective cylinders when Purchase Driver accepts the load.
@@ -319,6 +323,14 @@ export const ensureEmptyCylinderLoadTables = async (connection) => {
     if (error?.code !== "ER_DUP_FIELDNAME") {
       throw error;
     }
+  }
+
+  try {
+    await connection.execute(
+      `ALTER TABLE empty_cylinder_load_items ADD COLUMN system_shortage INT NULL`
+    );
+  } catch (error) {
+    if (error?.code !== "ER_DUP_FIELDNAME") throw error;
   }
 
   tablesEnsured = true;
@@ -630,6 +642,7 @@ export const getEmptyCylinderLoads = async (req, res) => {
           ORDER BY pt.id DESC
           LIMIT 1
         ) AS trip_number,
+        SUM(ecli.system_shortage) AS system_shortage,
         COALESCE(SUM(ecli.quantity), 0) AS total_qty,
         COALESCE(SUM(CASE WHEN ecli.category = 'DOMESTIC' THEN ecli.quantity ELSE 0 END), 0) AS domestic_qty,
         COALESCE(SUM(CASE WHEN ecli.category = 'COMMERCIAL' THEN ecli.quantity ELSE 0 END), 0) AS commercial_qty,
@@ -671,6 +684,7 @@ export const getEmptyCylinderLoads = async (req, res) => {
         acceptedAt: row.accepted_at,
         completedAt: row.completed_at,
         totalQuantity: Number(row.total_qty || 0),
+        systemShortage: row.system_shortage == null ? null : Number(row.system_shortage),
         domesticQuantity: Number(row.domestic_qty || 0),
         commercialQuantity: Number(row.commercial_qty || 0),
         totalDefectiveQuantity: Number(row.total_defective_qty || 0),
@@ -745,6 +759,7 @@ export const getEmptyCylinderLoadDetail = async (req, res) => {
         ecli.category,
         ecli.quantity,
         ecli.defective_quantity,
+        ecli.system_shortage,
         p.name AS product_name,
         c.name AS category_name
       FROM empty_cylinder_load_items ecli
@@ -765,6 +780,7 @@ export const getEmptyCylinderLoadDetail = async (req, res) => {
       categoryName: row.category_name || "",
       quantity: Number(row.quantity || 0),
       defectiveQuantity: Number(row.defective_quantity || 0),
+      systemShortage: row.system_shortage,
     });
 
     const domesticItems = itemRows
@@ -800,6 +816,8 @@ export const getEmptyCylinderLoadDetail = async (req, res) => {
         acceptedAt: load.accepted_at,
         completedAt: load.completed_at,
         totalQuantity: domesticQty + commercialQty,
+        systemShortage: itemRows.some(row => row.system_shortage != null)
+          ? itemRows.reduce((sum, row) => sum + Number(row.system_shortage), 0) : null,
         domesticQuantity: domesticQty,
         commercialQuantity: commercialQty,
         totalDefectiveQuantity: domesticDefectiveQty + commercialDefectiveQty,
@@ -1077,6 +1095,78 @@ export const cancelEmptyCylinderLoad = async (req, res) => {
   }
 };
 
+// Caller holds the pending load row FOR UPDATE and owns commit/rollback.
+export const acceptPendingLoad = async (connection, loadId, agencyId) => {
+  const [items] = await connection.execute(
+    `SELECT product_id, quantity, defective_quantity FROM empty_cylinder_load_items WHERE load_id = ?`,
+    [loadId]
+  );
+
+  for (const item of items) {
+    const pid = Number(item.product_id);
+    const qty = Number(item.quantity || 0);
+    const defQty = Number(item.defective_quantity || 0);
+
+    if (qty > 0) {
+      const [physRows] = await connection.execute(
+        `SELECT COALESCE(SUM(empty_quantity), 0) AS total FROM stock WHERE product_id = ? AND agency_id = ? FOR UPDATE`,
+        [pid, agencyId]
+      );
+      const physAvail = Number(physRows[0]?.total || 0);
+      if (qty > physAvail) {
+        return {
+          success: false,
+          message: `Only ${physAvail} physical empty cylinder(s) available for product ${pid}`,
+        };
+      }
+      await consumePhysicalEmptyStock(connection, pid, qty, agencyId);
+    }
+
+    if (defQty > 0) {
+      const [defRows] = await connection.execute(
+        `SELECT COALESCE(SUM(defective_quantity), 0) AS total FROM stock WHERE product_id = ? AND agency_id = ? FOR UPDATE`,
+        [pid, agencyId]
+      );
+      const defAvail = Number(defRows[0]?.total || 0);
+      if (defQty > defAvail) {
+        return {
+          success: false,
+          message: `Only ${defAvail} defective cylinder(s) available for product ${pid}`,
+        };
+      }
+      await consumePhysicalDefectiveStock(connection, pid, defQty, agencyId);
+    }
+  }
+
+  await connection.execute(
+    `UPDATE empty_cylinder_loads SET status = 'ACCEPTED', accepted_at = NOW() WHERE id = ?`,
+    [loadId]
+  );
+
+  await connection.execute(
+    `
+    UPDATE stock_transactions
+    SET isApproved = ?
+    WHERE reference_id = ?
+      AND agency_id = ?
+      AND type = 'EMPTY_RETURN'
+      AND stock_from = 'godown'
+      AND isApproved = ?
+    `,
+    [TXN_APPROVED, loadId, agencyId, TXN_PENDING]
+  );
+
+  for (const item of items) {
+    try {
+      await syncTodaySnapshotWithLiveStock(connection, agencyId, Number(item.product_id));
+    } catch (e) {
+      console.warn("Could not sync snapshot in acceptEmptyCylinderLoad:", e.message);
+    }
+  }
+
+  return { success: true };
+};
+
 // PUT /:loadId/accept — PENDING → ACCEPTED. Deducts PHYSICAL stock (empty + defective)
 // at acceptance; System empty stock stays unchanged until IOC Invoice completion.
 export const acceptEmptyCylinderLoad = async (req, res) => {
@@ -1092,6 +1182,7 @@ export const acceptEmptyCylinderLoad = async (req, res) => {
       });
     }
 
+    await ensureDailyStockTable(connection);
     await connection.beginTransaction();
 
     const [rows] = await connection.execute(
@@ -1115,73 +1206,10 @@ export const acceptEmptyCylinderLoad = async (req, res) => {
       });
     }
 
-    const [items] = await connection.execute(
-      `SELECT product_id, quantity, defective_quantity FROM empty_cylinder_load_items WHERE load_id = ?`,
-      [loadId]
-    );
-
-    for (const item of items) {
-      const pid = Number(item.product_id);
-      const qty = Number(item.quantity || 0);
-      const defQty = Number(item.defective_quantity || 0);
-
-      if (qty > 0) {
-        const [physRows] = await connection.execute(
-          `SELECT COALESCE(SUM(empty_quantity), 0) AS total FROM stock WHERE product_id = ? AND agency_id = ? FOR UPDATE`,
-          [pid, req.user.agency_id]
-        );
-        const physAvail = Number(physRows[0]?.total || 0);
-        if (qty > physAvail) {
-          await connection.rollback();
-          return res.status(400).json({
-            success: false,
-            message: `Only ${physAvail} physical empty cylinder(s) available for product ${pid}`,
-          });
-        }
-        await consumePhysicalEmptyStock(connection, pid, qty, req.user.agency_id);
-      }
-
-      if (defQty > 0) {
-        const [defRows] = await connection.execute(
-          `SELECT COALESCE(SUM(defective_quantity), 0) AS total FROM stock WHERE product_id = ? AND agency_id = ? FOR UPDATE`,
-          [pid, req.user.agency_id]
-        );
-        const defAvail = Number(defRows[0]?.total || 0);
-        if (defQty > defAvail) {
-          await connection.rollback();
-          return res.status(400).json({
-            success: false,
-            message: `Only ${defAvail} defective cylinder(s) available for product ${pid}`,
-          });
-        }
-        await consumePhysicalDefectiveStock(connection, pid, defQty, req.user.agency_id);
-      }
-    }
-
-    await connection.execute(
-      `UPDATE empty_cylinder_loads SET status = 'ACCEPTED', accepted_at = NOW() WHERE id = ?`,
-      [loadId]
-    );
-
-    await connection.execute(
-      `
-      UPDATE stock_transactions
-      SET isApproved = ?
-      WHERE reference_id = ?
-        AND agency_id = ?
-        AND type = 'EMPTY_RETURN'
-        AND stock_from = 'godown'
-        AND isApproved = ?
-      `,
-      [TXN_APPROVED, loadId, req.user.agency_id, TXN_PENDING]
-    );
-
-    for (const item of items) {
-      try {
-        await syncTodaySnapshotWithLiveStock(connection, req.user.agency_id, Number(item.product_id));
-      } catch (e) {
-        console.warn("Could not sync snapshot in acceptEmptyCylinderLoad:", e.message);
-      }
+    const accepted = await acceptPendingLoad(connection, loadId, req.user.agency_id);
+    if (!accepted.success) {
+      await connection.rollback();
+      return res.status(400).json(accepted);
     }
 
     await connection.commit();
@@ -1310,15 +1338,21 @@ export const completeEmptyLoadInTransaction = async (
   }
 
   const [items] = await connection.execute(
-    `SELECT product_id, quantity FROM empty_cylinder_load_items WHERE load_id = ?`,
+    `SELECT id, product_id, quantity FROM empty_cylinder_load_items WHERE load_id = ?`,
     [Number(loadId)]
   );
 
+  let systemShortage = 0;
   for (const item of items) {
     const pid = Number(item.product_id);
     const qty = Number(item.quantity || 0);
     if (qty > 0) {
-      await consumeSystemEmptyStock(connection, pid, qty, agencyId);
+      const shortage = await consumeSystemEmptyStock(connection, pid, qty, agencyId);
+      await connection.execute(
+        "UPDATE empty_cylinder_load_items SET system_shortage = ? WHERE id = ? AND load_id = ?",
+        [shortage, item.id, loadId]
+      );
+      systemShortage += shortage;
       try {
         await syncTodaySnapshotWithLiveStock(connection, agencyId, pid);
       } catch (e) {
@@ -1338,7 +1372,7 @@ export const completeEmptyLoadInTransaction = async (
     [resolvedInvoiceUrl, Number(loadId)]
   );
 
-  return { ok: true };
+  return { ok: true, systemShortage };
 };
 
 // PUT /:loadId/complete — ACCEPTED → COMPLETED. Records optional IOC invoice
@@ -1349,6 +1383,7 @@ export const completeEmptyCylinderLoad = async (req, res) => {
 
   try {
     const loadId = Number(req.params.loadId);
+    await ensureEmptyCylinderLoadTables(connection);
     const invoiceUrl = resolvePublicMediaUrl(req.body?.invoiceUrl);
 
     if (!loadId || Number.isNaN(loadId)) {
@@ -1358,6 +1393,7 @@ export const completeEmptyCylinderLoad = async (req, res) => {
       });
     }
 
+    await ensureDailyStockTable(connection);
     await connection.beginTransaction();
 
     const completion = await completeEmptyLoadInTransaction(
@@ -1382,6 +1418,7 @@ export const completeEmptyCylinderLoad = async (req, res) => {
     return res.json({
       success: true,
       message: "Load completed",
+      systemShortage: completion.systemShortage,
     });
   } catch (error) {
     await connection.rollback();

@@ -1,3 +1,4 @@
+import { iocAmountSql, transportSql } from "../utils/onlineAmounts.js";
 import db from "../config/db.js";
 import { getIstDateString, toIstSql } from "../utils/sqlTimezone.js";
 
@@ -39,12 +40,13 @@ export const getSalesReport = async (req, res) => {
             AND cylinder_sale.created_at BETWEEN ? AND ?
             AND cylinder_sale.status = 'DELIVERED'
         ), 0) AS total_cylinders,
-        COALESCE(SUM(s.total_amount), 0) AS total_amount,
-        COALESCE(SUM(CASE WHEN s.payment_method = 'ONLINE' OR EXISTS (
+        COALESCE(SUM(IF(s.payment_method = 'ONLINE', ${iocAmountSql} + IF(s.transportation_cash, ${transportSql}, 0), s.total_amount)), 0) AS total_amount,
+        COALESCE(SUM(CASE WHEN s.payment_method = 'ONLINE' THEN ${iocAmountSql} WHEN EXISTS (
           SELECT 1 FROM payments pm
           WHERE pm.sale_id = s.id AND pm.type = 'COMPANY'
         ) THEN s.total_amount ELSE 0 END), 0) AS direct_amount,
-        COALESCE(SUM(CASE WHEN s.payment_method = 'CASH' OR EXISTS (
+        COALESCE(SUM(CASE WHEN s.payment_method = 'ONLINE' THEN IF(s.transportation_cash, ${transportSql}, 0)
+          WHEN s.payment_method = 'CASH' OR EXISTS (
           SELECT 1 FROM payments pm
           WHERE pm.sale_id = s.id AND pm.type = 'DRIVER'
         ) THEN s.total_amount ELSE 0 END), 0) AS indirect_amount

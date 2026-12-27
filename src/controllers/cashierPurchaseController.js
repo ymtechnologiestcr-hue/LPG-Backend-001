@@ -105,11 +105,13 @@ export const getCashierDriverPurchases = async (req, res) => {
         u.name AS driver_name,
         su.name AS settled_by_name,
         (
-          SELECT GROUP_CONCAT(CONCAT(p.name, ' x ', pli.quantity) ORDER BY p.name SEPARATOR ', ')
+          SELECT JSON_ARRAYAGG(JSON_OBJECT(
+            'id', pli.id, 'name', p.name, 'quantity', pli.quantity, 'amount', pli.purchase_amount
+          ))
           FROM purchase_load_items pli
           INNER JOIN products p ON p.id = pli.product_id
           WHERE pli.load_id = pl.id
-        ) AS items_summary
+        ) AS line_items
       FROM purchase_loads pl
       LEFT JOIN purchase_trips pt ON pt.id = pl.trip_id
       LEFT JOIN users u ON u.id = pl.created_by
@@ -124,6 +126,9 @@ export const getCashierDriverPurchases = async (req, res) => {
     );
 
     const data = rows.map((r) => {
+      const items = (typeof r.line_items === "string" ? JSON.parse(r.line_items) : r.line_items || [])
+        .sort((a, b) => a.id - b.id)
+        .map(item => ({ ...item, rate: item.amount == null || !item.quantity ? null : round2(item.amount / item.quantity) }));
       const invoiceAmount = r.invoice_amount !== null ? round2(r.invoice_amount) : null;
       const amountPaid = round2(r.amount_paid);
       const pendingAmount = invoiceAmount !== null ? round2(Math.max(0, invoiceAmount - amountPaid)) : 0;
@@ -136,7 +141,8 @@ export const getCashierDriverPurchases = async (req, res) => {
         invoiceNumber: r.invoice_number || "-",
         invoiceUrl: r.invoice_url ? resolvePublicMediaUrl(r.invoice_url) : null,
         totalQuantity: Number(r.total_quantity || 0),
-        itemsSummary: r.items_summary || "-",
+        items,
+        itemsSummary: items.map(item => `${item.name} x ${item.quantity}`).join(", ") || "-",
         loadStatus: r.load_status,
         invoiceAmount,
         taxableValue: r.taxable_value !== null ? round2(r.taxable_value) : null,
@@ -168,7 +174,15 @@ export const settleCashierDriverPurchase = async (req, res) => {
   try {
     const agencyId = Number(req.user?.agency_id || 1);
     const loadId = Number(req.params.loadId);
-    const invoiceAmount = round2(req.body.invoice_amount ?? req.body.invoiceAmount);
+    let invoiceAmount = round2(req.body.invoice_amount ?? req.body.invoiceAmount);
+    const lines = req.body.items;
+    if (lines !== undefined) {
+      if (!Array.isArray(lines) || !lines.length ||
+          lines.some(line => !Number.isSafeInteger(line?.id) || !/^\d{1,10}(?:\.\d{1,2})?$/.test(String(line.amount)))) {
+        return res.status(400).json({ success: false, message: "Enter a valid amount for every item." });
+      }
+      invoiceAmount = lines.reduce((sum, line) => sum + Math.round(Number(line.amount) * 100), 0) / 100;
+    }
     const taxableValue =
       req.body.taxable_value !== undefined && req.body.taxable_value !== ""
         ? round2(req.body.taxable_value)
@@ -204,9 +218,36 @@ export const settleCashierDriverPurchase = async (req, res) => {
       return res.status(404).json({ success: false, message: "Purchase load not found" });
     }
 
+    if (lines) {
+      const [items] = await connection.query(
+        "SELECT id, quantity FROM purchase_load_items WHERE load_id = ? FOR UPDATE", [loadId]
+      );
+      const submitted = new Map(lines.map(line => [line.id, line]));
+      if (lines.length !== items.length || items.some(item =>
+        !submitted.has(item.id) || item.quantity <= 0 || Number(submitted.get(item.id).quantity) !== item.quantity
+      )) {
+        await connection.rollback();
+        return res.status(409).json({ success: false, message: "Invoice items changed. Refresh the purchase and try again." });
+      }
+      for (const item of items) {
+        await connection.query(
+          "UPDATE purchase_load_items SET purchase_amount = ? WHERE id = ? AND load_id = ?",
+          [submitted.get(item.id).amount, item.id, loadId]
+        );
+      }
+    } else if (round2(load.invoice_amount) !== invoiceAmount) {
+      // A legacy total-only client cannot supply a reliable breakdown.
+      await connection.query("UPDATE purchase_load_items SET purchase_amount = NULL WHERE load_id = ?", [loadId]);
+    }
+
     const isCredit = settlementMode === "CREDIT";
-    const initialPaid = isCredit ? 0 : invoiceAmount;
-    const nextStatus = isCredit ? "PENDING" : "SETTLED";
+    const paidOnCredit = load.settlement_mode === "CREDIT" ? round2(load.amount_paid) : 0;
+    if (paidOnCredit > 0 && (!isCredit || invoiceAmount < paidOnCredit)) {
+      await connection.rollback();
+      return res.status(409).json({ success: false, message: "Keep this invoice on credit and cover all payments already recorded." });
+    }
+    const initialPaid = isCredit ? paidOnCredit : invoiceAmount;
+    const nextStatus = initialPaid >= invoiceAmount ? "SETTLED" : initialPaid ? "PARTIAL" : "PENDING";
 
     await connection.query(
       `
@@ -248,7 +289,7 @@ export const settleCashierDriverPurchase = async (req, res) => {
         settlementMode,
         settlementStatus: nextStatus,
         amountPaid: initialPaid,
-        pendingAmount: isCredit ? invoiceAmount : 0,
+        pendingAmount: round2(invoiceAmount - initialPaid),
       },
     });
   } catch (error) {

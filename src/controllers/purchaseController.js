@@ -1,9 +1,10 @@
 import db from "../config/db.js";
 import {
+  acceptPendingLoad,
   completeEmptyLoadInTransaction,
   ensureEmptyCylinderLoadTables,
 } from "./emptyCylinderLoadController.js";
-import { recordPurchaseInDailySnapshot } from "../utils/stockLedger.js";
+import { ensureDailyStockTable, recordPurchaseInDailySnapshot } from "../utils/stockLedger.js";
 import {
   getAgencyProductFilterParams,
   getAgencyProductSqlFilter,
@@ -703,14 +704,24 @@ export const startEmptyCylinderTrip = async (req, res) => {
     await ensureEmptyCylinderLoadTables(connection);
     await ensurePurchaseTripEmptyColumns(connection);
 
+    await ensureDailyStockTable(connection);
     await connection.beginTransaction();
+
+    const agencyId = req.user.agency_id;
+    const [[manager]] = await connection.query(
+      "SELECT id FROM users WHERE id = ? AND agency_id = ? FOR UPDATE", [parsedUserId, agencyId]
+    );
+    if (!manager || parsedUserId !== Number(req.user.id)) {
+      await connection.rollback();
+      return res.status(403).json({ success: false, message: "This trip belongs to a different driver." });
+    }
 
     // One active trip per manager whatever its type: the driver and vehicle can
     // only be on one run, and the expense→trip window would otherwise be
     // ambiguous across two open trips.
     const [existingRows] = await connection.query(
       `
-      SELECT id
+      SELECT id, empty_load_id
       FROM purchase_trips
       WHERE purchase_manager_id = ? AND agency_id = ?
         AND status = 'IN_PROGRESS'
@@ -723,6 +734,9 @@ export const startEmptyCylinderTrip = async (req, res) => {
     if (existingRows.length) {
       const overview = await getTripOverview(connection, existingRows[0].id, req.user.agency_id);
       await connection.rollback();
+      if (Number(existingRows[0].empty_load_id) === parsedLoadId) {
+        return res.status(200).json({ success: true, message: "Return trip already started", data: overview });
+      }
       return res.status(409).json({
         success: false,
         message: "An active trip already exists",
@@ -734,11 +748,11 @@ export const startEmptyCylinderTrip = async (req, res) => {
       `
       SELECT id, purchase_manager_id, status
       FROM empty_cylinder_loads
-      WHERE id = ?
+      WHERE id = ? AND agency_id = ?
       LIMIT 1
       FOR UPDATE
       `,
-      [parsedLoadId]
+      [parsedLoadId, agencyId]
     );
 
     if (!loadRows.length) {
@@ -757,7 +771,13 @@ export const startEmptyCylinderTrip = async (req, res) => {
       });
     }
 
-    if (loadRows[0].status !== "ACCEPTED") {
+    if (loadRows[0].status === "PENDING") {
+      const accepted = await acceptPendingLoad(connection, parsedLoadId, agencyId);
+      if (!accepted.success) {
+        await connection.rollback();
+        return res.status(400).json(accepted);
+      }
+    } else if (loadRows[0].status !== "ACCEPTED") {
       await connection.rollback();
       return res.status(400).json({
         success: false,
@@ -769,12 +789,12 @@ export const startEmptyCylinderTrip = async (req, res) => {
       `
       SELECT id
       FROM purchase_trips
-      WHERE empty_load_id = ?
+      WHERE empty_load_id = ? AND agency_id = ?
         AND status <> 'CANCELLED'
       ORDER BY id DESC
       LIMIT 1
       `,
-      [parsedLoadId]
+      [parsedLoadId, agencyId]
     );
 
     if (duplicateRows.length) {
@@ -787,6 +807,7 @@ export const startEmptyCylinderTrip = async (req, res) => {
       });
     }
 
+    const stockAreaId = await resolveOrCreateAgencyStockAreaId(connection, agencyId, DEFAULT_PURCHASE_STOCK_AREA_ID);
     const nextTripNumber = await allocateNextSequence(
       connection,
       "purchase_trips",
@@ -803,7 +824,7 @@ export const startEmptyCylinderTrip = async (req, res) => {
       [
         parsedUserId,
         nextTripNumber,
-        DEFAULT_PURCHASE_STOCK_AREA_ID,
+        stockAreaId,
         parsedOdometer,
         resolvePublicMediaUrl(odometerImageUrl),
         parsedLoadId,
@@ -811,12 +832,13 @@ export const startEmptyCylinderTrip = async (req, res) => {
       ]
     );
 
+    const overview = await getTripOverview(connection, result.insertId, agencyId);
     await connection.commit();
 
     return res.status(201).json({
       success: true,
       message: "Empty cylinder trip started successfully",
-      data: await getTripOverview(connection, result.insertId, req.user.agency_id),
+      data: overview,
     });
   } catch (error) {
     await connection.rollback();
@@ -2069,14 +2091,15 @@ export const submitPurchaseTrip = async (req, res) => {
     // Runs before beginTransaction: the defensive ALTERs are DDL, which would
     // implicitly commit an open transaction.
     await ensurePurchaseTripEmptyColumns(connection);
-
+    await ensureEmptyCylinderLoadTables(connection);
+    await ensureDailyStockTable(connection);
     await connection.beginTransaction();
 
     const [tripRows] = await connection.query(
       `
-      SELECT id, status, trip_type
+      SELECT id, status, trip_type, empty_load_id, odometer_reading
       FROM purchase_trips
-      WHERE id = ? AND agency_id = ?
+      WHERE id = ? AND agency_id = ? FOR UPDATE
       `,
       [tripId, req.user.agency_id],
     );
@@ -2106,20 +2129,20 @@ export const submitPurchaseTrip = async (req, res) => {
       "end_odometer_image_url",
     );
 
-    // 2. ADD THIS ENTIRE BLOCK: Handle Empty Cylinder Trips
-    if (parsedEmptyLoadId) {
-      const [emptyLoadRows] = await connection.query(
-        `SELECT id, status FROM empty_cylinder_loads WHERE id = ? AND agency_id = ?`,
-        [parsedEmptyLoadId, req.user.agency_id]
-      );
-      if (!emptyLoadRows.length) {
+    // Use the locked trip's load even if an older client omits the ID.
+    const linkedLoad = Number(tripRows[0].empty_load_id);
+    if (parsedEmptyLoadId && parsedEmptyLoadId !== linkedLoad) {
+      await connection.rollback();
+      return res.status(400).json({ success: false, message: "Return load does not match this trip." });
+    }
+    if (tripRows[0].trip_type === TRIP_TYPE.EMPTY) {
+      if (!linkedLoad || parsedEndOdometer < Number(tripRows[0].odometer_reading)) {
         await connection.rollback();
-        return res.status(404).json({ success: false, message: "Empty cylinder load not found" });
+        return res.status(400).json({ success: false, message: "Check the return load and closing odometer." });
       }
-
       const completion = await completeEmptyLoadInTransaction(
         connection,
-        parsedEmptyLoadId,
+        linkedLoad,
         resolvedInvoiceUrl,
         req.user.agency_id
       );
@@ -2149,10 +2172,10 @@ export const submitPurchaseTrip = async (req, res) => {
       return res.json({
         success: true,
         message: "Empty cylinder trip and load completed successfully",
+        systemShortage: completion.systemShortage,
       });
     }
 
-    // 3. EXISTING LOGIC STARTS HERE (leave this unchanged, it runs for regular trips)
     const [loadRows] = await connection.query(
       `
       SELECT id, status
@@ -2279,6 +2302,7 @@ export const submitEmptyCylinderTrip = async (req, res) => {
     await ensureEmptyCylinderLoadTables(connection);
     await ensurePurchaseTripEmptyColumns(connection);
 
+    await ensureDailyStockTable(connection);
     await connection.beginTransaction();
 
     const [tripRows] = await connection.query(
@@ -2373,12 +2397,14 @@ export const submitEmptyCylinderTrip = async (req, res) => {
       });
     }
 
+    const overview = await getTripOverview(connection, tripId, req.user.agency_id);
     await connection.commit();
 
     return res.json({
       success: true,
       message: "Empty cylinder trip completed successfully",
-      data: await getTripOverview(connection, tripId, req.user.agency_id),
+      systemShortage: completion.systemShortage,
+      data: overview,
     });
   } catch (error) {
     await connection.rollback();

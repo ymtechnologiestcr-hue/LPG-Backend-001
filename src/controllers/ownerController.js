@@ -342,9 +342,9 @@ export const getOwnerDashboard = async (req, res) => {
     const [paymentSummaryRows] = await db.execute(
       `
       SELECT
-        COALESCE(SUM(CASE WHEN p.method = 'CASH' AND p.type = 'DRIVER' AND (s.payment_method != 'ONLINE' OR s.payment_method IS NULL) AND p.status = 'SUCCESS' THEN p.amount ELSE 0 END), 0) AS cash_sales,
-        COALESCE(SUM(CASE WHEN p.method = 'UPI' AND p.type = 'DRIVER' AND (s.payment_method != 'ONLINE' OR s.payment_method IS NULL) AND p.status = 'SUCCESS' THEN p.amount ELSE 0 END), 0) AS gpay_sales,
-        COALESCE(SUM(CASE WHEN (p.type = 'COMPANY' OR p.method = 'CARD' OR s.payment_method = 'ONLINE') AND p.status = 'SUCCESS' THEN p.amount ELSE 0 END), 0) AS online_sales
+        COALESCE(SUM(CASE WHEN p.method = 'CASH' AND p.type = 'DRIVER' AND (s.payment_method != 'ONLINE' OR s.payment_method IS NULL OR s.transportation_cash = 1) AND p.status = 'SUCCESS' THEN p.amount ELSE 0 END), 0) AS cash_sales,
+        COALESCE(SUM(CASE WHEN p.method = 'UPI' AND p.type = 'DRIVER' AND (s.payment_method != 'ONLINE' OR s.payment_method IS NULL OR s.transportation_cash = 1) AND p.status = 'SUCCESS' THEN p.amount ELSE 0 END), 0) AS gpay_sales,
+        COALESCE(SUM(CASE WHEN (p.type = 'COMPANY' OR p.method = 'CARD' OR (s.payment_method = 'ONLINE' AND s.transportation_cash = 0)) AND p.status = 'SUCCESS' THEN p.amount ELSE 0 END), 0) AS online_sales
       FROM payments p
       INNER JOIN sales s ON s.id = p.sale_id
       WHERE s.status = 'DELIVERED'
@@ -367,9 +367,9 @@ export const getOwnerDashboard = async (req, res) => {
         d.id AS driver_id,
         u.name AS driver_name,
         COUNT(DISTINCT s.id) AS deliveries,
-        COALESCE(SUM(CASE WHEN p.method = 'CASH' AND p.type = 'DRIVER' AND (s.payment_method != 'ONLINE' OR s.payment_method IS NULL) AND p.status = 'SUCCESS' THEN p.amount ELSE 0 END), 0) AS cash,
-        COALESCE(SUM(CASE WHEN p.method = 'UPI' AND p.type = 'DRIVER' AND (s.payment_method != 'ONLINE' OR s.payment_method IS NULL) AND p.status = 'SUCCESS' THEN p.amount ELSE 0 END), 0) AS gpay,
-        COALESCE(SUM(CASE WHEN p.method IN ('CASH', 'UPI') AND p.type = 'DRIVER' AND (s.payment_method != 'ONLINE' OR s.payment_method IS NULL) AND p.status = 'SUCCESS' THEN p.amount ELSE 0 END), 0) AS total_sales
+        COALESCE(SUM(CASE WHEN p.method = 'CASH' AND p.type = 'DRIVER' AND (s.payment_method != 'ONLINE' OR s.payment_method IS NULL OR s.transportation_cash = 1) AND p.status = 'SUCCESS' THEN p.amount ELSE 0 END), 0) AS cash,
+        COALESCE(SUM(CASE WHEN p.method = 'UPI' AND p.type = 'DRIVER' AND (s.payment_method != 'ONLINE' OR s.payment_method IS NULL OR s.transportation_cash = 1) AND p.status = 'SUCCESS' THEN p.amount ELSE 0 END), 0) AS gpay,
+        COALESCE(SUM(CASE WHEN p.method IN ('CASH', 'UPI') AND p.type = 'DRIVER' AND (s.payment_method != 'ONLINE' OR s.payment_method IS NULL OR s.transportation_cash = 1) AND p.status = 'SUCCESS' THEN p.amount ELSE 0 END), 0) AS total_sales
       FROM drivers d
       INNER JOIN users u ON u.id = d.user_id
       LEFT JOIN sales s
@@ -679,7 +679,7 @@ export const getOwnerDashboardInsights = async (req, res) => {
         FROM sales s
         INNER JOIN payments p ON p.sale_id = s.id
         WHERE s.status = 'DELIVERED' AND p.type = 'DRIVER' AND p.status = 'SUCCESS'
-          AND (s.payment_method != 'ONLINE' OR s.payment_method IS NULL)
+          AND (s.payment_method != 'ONLINE' OR s.payment_method IS NULL OR s.transportation_cash = 1)
           AND p.method IN ('CASH', 'UPI')
           AND s.agency_id = ?
           AND DATE(COALESCE(s.delivered_at, s.created_at)) BETWEEN ? AND ?

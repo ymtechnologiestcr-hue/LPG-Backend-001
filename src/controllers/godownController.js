@@ -5,6 +5,7 @@ import {
   getDriverCarryForward,
 } from "../utils/driverCarryForward.js";
 import {
+  ensureDailyStockTable,
   recordPurchaseInDailySnapshot,
   syncTodaySnapshotWithLiveStock,
 } from "../utils/stockLedger.js";
@@ -543,7 +544,6 @@ export const getGodownDashboardData = async (req, res) => {
 export const getStockDetailByType = async (req, res) => {
   try {
     const rawType = String(req.params.type || "").toLowerCase();
-    const { startDate, endDate } = resolveDateRange(req.query);
 
     const isEmptyView = rawType.startsWith("empty-");
 
@@ -582,32 +582,6 @@ export const getStockDetailByType = async (req, res) => {
       `,
       [req.user.agency_id, normalizedType, ...getAgencyProductFilterParams(req.user.agency_id)]
     );
-
-    // For empty view:
-    //   system   = sales_items.empty_cylinder_qty (what drivers collected — same source as driver app)
-    //   physical = stock.empty_quantity (what godown has approved and received)
-    let emptyReturnByProduct = {};
-    if (isEmptyView) {
-      const [emptyTxRows] = await db.execute(
-        `
-        SELECT
-          si.product_id,
-          COALESCE(SUM(si.empty_cylinder_qty), 0) AS total_returned
-        FROM sales s
-        INNER JOIN sales_items si ON si.sale_id = s.id
-        WHERE s.status = 'DELIVERED'
-          AND s.agency_id = ?
-          AND si.empty_cylinder_status IN ('DELIVERED', 'PARTIAL_DELIVERED')
-          AND COALESCE(si.empty_cylinder_qty, 0) > 0
-          AND DATE(COALESCE(s.delivered_at, s.created_at)) BETWEEN ? AND ?
-        GROUP BY si.product_id
-        `,
-        [req.user.agency_id, startDate, endDate]
-      );
-      emptyTxRows.forEach((r) => {
-        emptyReturnByProduct[Number(r.product_id)] = Number(r.total_returned || 0);
-      });
-    }
 
     // For the available view we present TOTAL UNSOLD stock and its system value:
     //   Physical = stock.quantity (in godown) + cylinders in hand with drivers
@@ -695,10 +669,8 @@ export const getStockDetailByType = async (req, res) => {
 
       if (isEmptyView) {
         // physical = stock.empty_quantity (approved and received at godown)
-        // system   = stock.system_empty_quantity (confirmed in IOC), fallback to collected empties if uninitialized
         physical = emptyQty;
-        const trackedSysEmpty = Number(row.system_empty_quantity || 0);
-        system = trackedSysEmpty > 0 ? trackedSysEmpty : (emptyReturnByProduct[Number(row.product_id)] ?? 0);
+        system = Number(row.system_empty_quantity ?? 0);
         quantityValue = Math.max(qty, 0);
       } else {
         // physical = total unsold = godown on-hand + cylinders in hand with drivers
@@ -1081,6 +1053,7 @@ export const getStockInLoadDetail = async (req, res) => {
           driver: loadRows[0].driver_name || "Unknown Driver",
           vehicle: loadRows[0].vehicle_number || "N/A",
           depot: null,
+          invoiceNumber: loadRows[0].invoice_number || null,
           invoice: loadRows[0].invoice_number || `INV-${loadNumber}`,
           invoiceImageUrl: resolvePublicMediaUrl(loadRows[0].invoice_url),
           qty: totalQty,
@@ -1226,16 +1199,17 @@ export const approveStockInLoad = async (req, res) => {
     const { loadId } = req.params;
     const agencyId = req.user?.agency_id || 1;
 
+    await ensureDailyStockTable(connection);
     await connection.beginTransaction();
 
     // 1. Check purchase_loads first
     const [loadRows] = await connection.execute(
       `
-      SELECT pl.id, pl.status, pl.stock_area_id, pl.created_by, pl.trip_id,
+      SELECT pl.id, pl.status, pl.stock_area_id, pl.created_by, pl.trip_id, pl.invoice_number,
              pt.status AS trip_status, pt.ended_at AS trip_ended_at
       FROM purchase_loads pl
       LEFT JOIN purchase_trips pt ON pt.id = pl.trip_id
-      WHERE pl.id = ? AND pl.agency_id = ?
+      WHERE pl.id = ? AND pl.agency_id = ? FOR UPDATE
       `,
       [loadId, agencyId]
     );
@@ -1322,6 +1296,29 @@ export const approveStockInLoad = async (req, res) => {
       });
     }
 
+    // Req 9: Persist optional SQC Register entries entered during purchase load approval
+    const rawSqcEntries = Array.isArray(req.body?.sqcEntries)
+      ? req.body.sqcEntries
+      : req.body?.sqc && typeof req.body.sqc === "object"
+        ? [req.body.sqc]
+        : [];
+    const sampled = new Set();
+    for (const entry of rawSqcEntries) {
+      const serial = String(entry?.serial_number || entry?.serialNumber || "").trim().toUpperCase();
+      const gross = entry?.gross_weight ?? entry?.grossWeight;
+      const tare = entry?.tare_weight ?? entry?.tareWeight;
+      if (!entry || (serial && sampled.has(serial)) ||
+          (entry.product_id && !itemsToApprove.some(item => Number(item.product_id) === Number(entry.product_id))) ||
+          [gross, tare].some(v => v != null && v !== "" && (!Number.isFinite(Number(v)) || Number(v) < 0)) ||
+          (gross != null && tare != null && Number(gross) < Number(tare)) ||
+          (entry.check_date && !isRegisterDate(entry.check_date)) ||
+          (entry.invoice_date && !isRegisterDate(entry.invoice_date))) {
+        await connection.rollback();
+        return res.status(400).json({ success: false, message: "Check SQC dates, weights, product and duplicate cylinder numbers." });
+      }
+      sampled.add(serial);
+    }
+
     // Increase physical + system stock in godown on purchase approval
     for (const row of itemsToApprove) {
       await increaseStock(connection, {
@@ -1384,15 +1381,9 @@ export const approveStockInLoad = async (req, res) => {
       await syncPurchaseApprovalState(connection, loadId, agencyId);
     }
 
-    // Req 9: Persist optional SQC Register entries entered during purchase load approval
-    const rawSqcEntries = Array.isArray(req.body?.sqcEntries)
-      ? req.body.sqcEntries
-      : req.body?.sqc && typeof req.body.sqc === "object"
-        ? [req.body.sqc]
-        : [];
     if (rawSqcEntries.length > 0) {
       const loadMeta = isPurchaseLoad ? loadRows[0] : null;
-      const defaultDate = new Date().toISOString().slice(0, 10);
+      const defaultDate = getTodayIsoDate();
       for (const entry of rawSqcEntries) {
         const serialNumber = String(entry.serial_number || entry.serialNumber || "").trim() || null;
         const grossWeight =
@@ -1417,10 +1408,10 @@ export const approveStockInLoad = async (req, res) => {
         await connection.execute(
           `INSERT INTO sqc_registers (
             agency_id, load_id, trip_id, product_id, check_date, truck_number,
-            invoice_number, invoice_date, total_quantity, drawn_by,
+            invoice_number, invoice_date, total_quantity, drawn_by, driver_name,
             serial_number, test_date, presence_of_seal, bung_leak, body_leak,
             gross_weight, tare_weight, net_weight, remarks, created_by
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             agencyId,
             isPurchaseLoad ? loadId : null,
@@ -1432,6 +1423,7 @@ export const approveStockInLoad = async (req, res) => {
             /^\d{4}-\d{2}-\d{2}$/.test(String(entry.invoice_date || "")) ? entry.invoice_date : null,
             Number(entry.total_quantity || entry.quantity || itemsToApprove.reduce((s, r) => s + Number(r.quantity || 0), 0)) || null,
             String(entry.drawn_by || entry.drawnBy || "").trim() || null,
+            String(entry.driver_name || entry.driverName || "").trim() || null,
             serialNumber,
             String(entry.test_date || entry.testDate || "").trim() || null,
             String(entry.presence_of_seal || entry.presenceOfSeal || "YES").toUpperCase() === "NO" ? "NO" : "YES",
@@ -3569,9 +3561,10 @@ export const getTransferEmptyReturns = async (req, res) => {
         p.type AS product_type,
         c.name AS category_name,
         eu.name AS from_customer_name,
+        eu.consumer_number AS from_consumer_number,
         COALESCE(cta.agency_name, nu.name) AS to_customer_name
       FROM stock_transactions st
-      JOIN customer_connection_transfers t ON t.id = st.reference_id
+      JOIN customer_connection_transfers t ON t.id = st.reference_id AND t.agency_id = st.agency_id
       JOIN products p ON p.id = st.product_id
       LEFT JOIN categories c ON c.id = p.category_id
       LEFT JOIN users eu ON eu.id = t.existing_customer_id
@@ -3596,6 +3589,7 @@ export const getTransferEmptyReturns = async (req, res) => {
       category: row.category_name,
       quantity: Number(row.quantity || 0),
       fromCustomer: row.from_customer_name || "",
+      consumerNumber: row.from_consumer_number || "",
       toCustomer: row.to_customer_name || "",
       createdAt: row.created_at,
     }));
@@ -4696,6 +4690,12 @@ export const createDefectiveDamageType = async (req, res) => {
   }
 };
 
+const isRegisterDate = value => {
+  if (!DATE_ONLY_REGEX.test(value)) return false;
+  const date = new Date(value + "T00:00:00Z");
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+};
+
 // Req 8: Pre Delivery Check (PDC) Register
 export const getPdcRegister = async (req, res) => {
   try {
@@ -4710,7 +4710,7 @@ export const getPdcRegister = async (req, res) => {
     }
 
     const [rows] = await db.query(
-      `SELECT pr.*, p.name AS product_name
+      `SELECT pr.*, DATE_FORMAT(pr.check_date, '%Y-%m-%d') AS date_iso, p.name AS product_name
        FROM pdc_registers pr
        LEFT JOIN products p ON p.id = pr.product_id
        ${where}
@@ -4722,7 +4722,7 @@ export const getPdcRegister = async (req, res) => {
       success: true,
       data: rows.map((r) => ({
         id: Number(r.id),
-        checkDate: r.check_date instanceof Date ? r.check_date.toISOString().slice(0, 10) : String(r.check_date || "").slice(0, 10),
+        checkDate: r.date_iso,
         vehicleNumber: r.vehicle_number || "-",
         driverId: r.driver_id ? Number(r.driver_id) : null,
         driverName: r.driver_name || "-",
@@ -4735,6 +4735,7 @@ export const getPdcRegister = async (req, res) => {
         bungLeak: r.bung_leak,
         bodyLeak: r.body_leak,
         stDue: r.st_due,
+        signature: r.deliveryman_signature || "",
         remarks: r.remarks || "",
       })),
     });
@@ -4747,47 +4748,45 @@ export const getPdcRegister = async (req, res) => {
 export const createPdcRegisterEntry = async (req, res) => {
   try {
     const agencyId = Number(req.user?.agency_id || 1);
-    const rawDate = String(req.body?.check_date || req.body?.checkDate || "").trim();
-    const checkDate = DATE_ONLY_REGEX.test(rawDate) ? rawDate : getTodayIsoDate();
-    const tripNo = String(req.body?.trip_no || req.body?.tripNo || "I trip").trim();
-    const cylinderCount = Number(
-      req.body?.cylinder_count ?? req.body?.cylinderCount ?? req.body?.no_of_cylinders ?? req.body?.noOfCylinders ?? 0
-    );
-
-    if (cylinderCount <= 0) {
-      return res.status(400).json({ success: false, message: "No of cylinders must be greater than 0" });
+    // Save every trip on one sheet with one atomic statement. Older clients
+    // send a single trip directly in the request body.
+    const entries = req.body?.entries ?? [req.body];
+    if (!Array.isArray(entries) || !entries.length) {
+      return res.status(400).json({ success: false, message: "Enter at least one trip." });
     }
-
+    const values = [];
+    for (const entry of entries) {
+      const date = entry?.check_date ?? entry?.checkDate ?? getTodayIsoDate();
+      const trip = String(entry?.trip_no || entry?.tripNo || "I trip").trim();
+      const qty = Number(entry?.cylinder_count ?? entry?.cylinderCount ?? entry?.no_of_cylinders ?? entry?.noOfCylinders);
+      const checks = [
+        entry?.weight_check ?? entry?.weightCheck, entry?.seal_ok ?? entry?.sealOk,
+        entry?.bung_leak ?? entry?.bungLeak, entry?.body_leak ?? entry?.bodyLeak, entry?.st_due ?? entry?.stDue,
+      ].map(v => String(v || "").toUpperCase());
+      if (!isRegisterDate(date) || !trip || !Number.isSafeInteger(qty) || qty <= 0 ||
+          checks.some((value, index) => !(index < 2 ? ["OK", "NOT_OK"] : ["YES", "NO"]).includes(value))) {
+        return res.status(400).json({ success: false, message: "Check the date, trip, cylinder count and all five inspection results." });
+      }
+      values.push([
+        agencyId, date,
+        String(entry.vehicle_number || entry.vehicleNumber || entry.vehicle_no || entry.vehicleNo || "").trim() || null,
+        Number(entry.driver_id || entry.driverId) || null,
+        String(entry.driver_name || entry.driverName || entry.delivery_boy_name || entry.deliveryBoyName || "").trim() || null,
+        Number(entry.product_id || entry.productId) || null,
+        String(entry.category_name || entry.categoryName || entry.category || "").trim() || null,
+        trip, qty, ...checks, String(entry.remarks || "").trim() || null,
+        String(entry.signature || "").trim() || null, req.user.id,
+      ]);
+    }
     const [insertRes] = await db.query(
       `INSERT INTO pdc_registers (
         agency_id, check_date, vehicle_number, driver_id, driver_name,
         product_id, category_name, trip_no, cylinder_count,
-        weight_check, seal_ok, bung_leak, body_leak, st_due, remarks, created_by
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        agencyId,
-        checkDate,
-        String(req.body?.vehicle_number || req.body?.vehicleNumber || req.body?.vehicle_no || req.body?.vehicleNo || "").trim() || null,
-        req.body?.driver_id || req.body?.driverId ? Number(req.body?.driver_id || req.body?.driverId) : null,
-        String(req.body?.driver_name || req.body?.driverName || req.body?.delivery_boy_name || req.body?.deliveryBoyName || "").trim() || null,
-        req.body?.product_id || req.body?.productId ? Number(req.body?.product_id || req.body?.productId) : null,
-        String(req.body?.category_name || req.body?.categoryName || req.body?.category || "").trim() || null,
-        tripNo,
-        Math.floor(cylinderCount),
-        String(req.body?.weight_check || req.body?.weightCheck || "OK").toUpperCase() === "NOT_OK" ? "NOT_OK" : "OK",
-        String(req.body?.seal_ok || req.body?.sealOk || "OK").toUpperCase() === "NOT_OK" ? "NOT_OK" : "OK",
-        String(req.body?.bung_leak || req.body?.bungLeak || "NO").toUpperCase() === "YES" ? "YES" : "NO",
-        String(req.body?.body_leak || req.body?.bodyLeak || "NO").toUpperCase() === "YES" ? "YES" : "NO",
-        String(req.body?.st_due || req.body?.stDue || "NO").toUpperCase() === "YES" ? "YES" : "NO",
-        String(req.body?.remarks || "").trim() || null,
-        req.user?.id || null,
-      ]
+        weight_check, seal_ok, bung_leak, body_leak, st_due, remarks, deliveryman_signature, created_by
+      ) VALUES ?`, [values]
     );
-
     return res.status(201).json({
-      success: true,
-      message: "PDC Register entry saved",
-      data: { id: insertRes.insertId },
+      success: true, message: "PDC register saved", data: { id: insertRes.insertId, count: values.length },
     });
   } catch (error) {
     console.error("createPdcRegisterEntry error:", error);
@@ -4813,11 +4812,12 @@ export const getSqcRegister = async (req, res) => {
     }
 
     const [rows] = await db.query(
-      `SELECT sqc.*, p.name AS product_name
+      `SELECT sqc.*, DATE_FORMAT(sqc.check_date, '%Y-%m-%d') AS date_iso,
+         DATE_FORMAT(sqc.invoice_date, '%Y-%m-%d') AS invoice_iso, p.name AS product_name
        FROM sqc_registers sqc
        LEFT JOIN products p ON p.id = sqc.product_id
        ${where}
-       ORDER BY sqc.check_date DESC, sqc.id DESC`,
+       ORDER BY sqc.check_date DESC, sqc.load_id DESC, sqc.id ASC`,
       params
     );
 
@@ -4827,10 +4827,11 @@ export const getSqcRegister = async (req, res) => {
         id: Number(r.id),
         loadId: r.load_id ? Number(r.load_id) : null,
         tripId: r.trip_id ? Number(r.trip_id) : null,
-        checkDate: r.check_date instanceof Date ? r.check_date.toISOString().slice(0, 10) : String(r.check_date || "").slice(0, 10),
+        checkDate: r.date_iso,
         truckNumber: r.truck_number || "-",
         invoiceNumber: r.invoice_number || "-",
-        invoiceDate: r.invoice_date ? (r.invoice_date instanceof Date ? r.invoice_date.toISOString().slice(0, 10) : String(r.invoice_date).slice(0, 10)) : "-",
+        invoiceDate: r.invoice_iso || "-",
+        driverName: r.driver_name || "-",
         totalQuantity: r.total_quantity !== null ? Number(r.total_quantity) : null,
         drawnBy: r.drawn_by || "-",
         productName: r.product_name || "-",
@@ -4868,10 +4869,10 @@ export const createSqcRegisterEntry = async (req, res) => {
     const [insertRes] = await db.query(
       `INSERT INTO sqc_registers (
         agency_id, load_id, trip_id, product_id, check_date, truck_number,
-        invoice_number, invoice_date, total_quantity, drawn_by,
+        invoice_number, invoice_date, total_quantity, drawn_by, driver_name,
         serial_number, test_date, presence_of_seal, bung_leak, body_leak,
         gross_weight, tare_weight, net_weight, remarks, created_by
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         agencyId,
         req.body?.load_id ? Number(req.body.load_id) : null,
@@ -4885,6 +4886,7 @@ export const createSqcRegisterEntry = async (req, res) => {
           ? Number(req.body?.total_quantity ?? req.body?.totalQuantity ?? req.body?.quantity)
           : null,
         String(req.body?.drawn_by || req.body?.drawnBy || "").trim() || null,
+        String(req.body?.driver_name || req.body?.driverName || "").trim() || null,
         String(req.body?.serial_number || req.body?.serialNumber || "").trim() || null,
         String(req.body?.test_date || req.body?.testDate || "").trim() || null,
         String(req.body?.presence_of_seal || req.body?.presenceOfSeal || "YES").toUpperCase() === "NO" ? "NO" : "YES",
