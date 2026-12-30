@@ -30,16 +30,17 @@ const allocateNextEmptyLoadNumber = async (connection, agencyId) => {
 // --- Stock availability & split Physical/System stock helpers ---
 
 const getAvailableEmptyForUpdate = async (connection, productId, agencyId, excludeLoadId = null) => {
+  // Req 7: Link stock-out empty max to system_empty_quantity rather than physical empty_quantity
   const [rows] = await connection.execute(
     `
-    SELECT COALESCE(SUM(empty_quantity), 0) AS total
+    SELECT COALESCE(SUM(system_empty_quantity), 0) AS total
     FROM stock
     WHERE product_id = ? AND agency_id = ?
     FOR UPDATE
     `,
     [Number(productId), agencyId]
   );
-  const physicalTotal = Number(rows[0]?.total || 0);
+  const systemTotal = Number(rows[0]?.total || 0);
 
   const [pendingRows] = await connection.execute(
     `
@@ -54,7 +55,7 @@ const getAvailableEmptyForUpdate = async (connection, productId, agencyId, exclu
     [agencyId, Number(productId), excludeLoadId, excludeLoadId]
   );
 
-  return Math.max(0, physicalTotal - Number(pendingRows[0]?.pending_qty || 0));
+  return Math.max(0, systemTotal - Number(pendingRows[0]?.pending_qty || 0));
 };
 
 const getAvailableDefectiveForUpdate = async (connection, productId, agencyId, excludeLoadId = null) => {
@@ -1108,15 +1109,16 @@ export const acceptPendingLoad = async (connection, loadId, agencyId) => {
     const defQty = Number(item.defective_quantity || 0);
 
     if (qty > 0) {
-      const [physRows] = await connection.execute(
-        `SELECT COALESCE(SUM(empty_quantity), 0) AS total FROM stock WHERE product_id = ? AND agency_id = ? FOR UPDATE`,
+      // Req 7: Enforce empty dispatch availability against system_empty_quantity
+      const [sysRows] = await connection.execute(
+        `SELECT COALESCE(SUM(system_empty_quantity), 0) AS total FROM stock WHERE product_id = ? AND agency_id = ? FOR UPDATE`,
         [pid, agencyId]
       );
-      const physAvail = Number(physRows[0]?.total || 0);
-      if (qty > physAvail) {
+      const sysAvail = Number(sysRows[0]?.total || 0);
+      if (qty > sysAvail) {
         return {
           success: false,
-          message: `Only ${physAvail} physical empty cylinder(s) available for product ${pid}`,
+          message: `Only ${sysAvail} system empty cylinder(s) available for product ${pid}`,
         };
       }
       await consumePhysicalEmptyStock(connection, pid, qty, agencyId);

@@ -472,7 +472,7 @@ export const ensureSchemaUpdated = async (executor = db) => {
         await executor.query(`
           UPDATE purchase_trips pt
           INNER JOIN (
-            SELECT id, ROW_NUMBER() OVER (PARTITION BY agency_id ORDER BY id ASC) AS seq_num
+            SELECT id, ROW_NUMBER() OVER (PARTITION BY agency_id, COALESCE(trip_type, 'CYLINDER') ORDER BY id ASC) AS seq_num
             FROM purchase_trips
           ) ranked ON ranked.id = pt.id
           SET pt.trip_number = ranked.seq_num
@@ -856,6 +856,151 @@ export const ensureSchemaUpdated = async (executor = db) => {
           INDEX idx_safety_checks_consumer (agency_id, consumer_number)
         )
       `);
+
+      // --- Dec 29 PDF Req 1: expenses.approved_at / approved_by ---
+      const expCols = await getColSet("expenses");
+      if (expCols.size) {
+        if (!expCols.has("approved_at")) {
+          await executor.query("ALTER TABLE expenses ADD COLUMN approved_at TIMESTAMP NULL");
+        }
+        if (!expCols.has("approved_by")) {
+          await executor.query("ALTER TABLE expenses ADD COLUMN approved_by INT NULL");
+        }
+      }
+
+      // --- Dec 29 PDF Req 4: GST breakdown on purchase_loads & purchase_load_items ---
+      const plCols2 = await getColSet("purchase_loads");
+      if (plCols2.size) {
+        if (!plCols2.has("gst_rate")) {
+          await executor.query("ALTER TABLE purchase_loads ADD COLUMN gst_rate DECIMAL(5,2) NULL");
+        }
+        if (!plCols2.has("gst_split_type")) {
+          await executor.query("ALTER TABLE purchase_loads ADD COLUMN gst_split_type ENUM('CGST_SGST','IGST') NULL");
+        }
+        if (!plCols2.has("cgst_amount")) {
+          await executor.query("ALTER TABLE purchase_loads ADD COLUMN cgst_amount DECIMAL(12,2) NULL");
+        }
+        if (!plCols2.has("sgst_amount")) {
+          await executor.query("ALTER TABLE purchase_loads ADD COLUMN sgst_amount DECIMAL(12,2) NULL");
+        }
+        if (!plCols2.has("igst_amount")) {
+          await executor.query("ALTER TABLE purchase_loads ADD COLUMN igst_amount DECIMAL(12,2) NULL");
+        }
+      }
+      const pliCols = await getColSet("purchase_load_items");
+      if (pliCols.size) {
+        if (!pliCols.has("gst_rate")) {
+          await executor.query("ALTER TABLE purchase_load_items ADD COLUMN gst_rate DECIMAL(5,2) NULL");
+        }
+        if (!pliCols.has("taxable_value")) {
+          await executor.query("ALTER TABLE purchase_load_items ADD COLUMN taxable_value DECIMAL(12,2) NULL");
+        }
+        if (!pliCols.has("gst_amount")) {
+          await executor.query("ALTER TABLE purchase_load_items ADD COLUMN gst_amount DECIMAL(12,2) NULL");
+        }
+      }
+
+      // --- Dec 29 PDF Req 6: Settlement & GST columns on empty_cylinder_loads / items + RETURN source_type ---
+      const eclCols = await getColSet("empty_cylinder_loads");
+      if (eclCols.size) {
+        if (!eclCols.has("invoice_amount")) {
+          await executor.query("ALTER TABLE empty_cylinder_loads ADD COLUMN invoice_amount DECIMAL(12,2) NULL");
+        }
+        if (!eclCols.has("taxable_value")) {
+          await executor.query("ALTER TABLE empty_cylinder_loads ADD COLUMN taxable_value DECIMAL(12,2) NULL");
+        }
+        if (!eclCols.has("gst_rate")) {
+          await executor.query("ALTER TABLE empty_cylinder_loads ADD COLUMN gst_rate DECIMAL(5,2) NULL");
+        }
+        if (!eclCols.has("gst_amount")) {
+          await executor.query("ALTER TABLE empty_cylinder_loads ADD COLUMN gst_amount DECIMAL(12,2) NULL");
+        }
+        if (!eclCols.has("gst_split_type")) {
+          await executor.query("ALTER TABLE empty_cylinder_loads ADD COLUMN gst_split_type ENUM('CGST_SGST','IGST') NULL");
+        }
+        if (!eclCols.has("cgst_amount")) {
+          await executor.query("ALTER TABLE empty_cylinder_loads ADD COLUMN cgst_amount DECIMAL(12,2) NULL");
+        }
+        if (!eclCols.has("sgst_amount")) {
+          await executor.query("ALTER TABLE empty_cylinder_loads ADD COLUMN sgst_amount DECIMAL(12,2) NULL");
+        }
+        if (!eclCols.has("igst_amount")) {
+          await executor.query("ALTER TABLE empty_cylinder_loads ADD COLUMN igst_amount DECIMAL(12,2) NULL");
+        }
+        if (!eclCols.has("settlement_mode")) {
+          await executor.query("ALTER TABLE empty_cylinder_loads ADD COLUMN settlement_mode VARCHAR(20) NULL");
+        }
+        if (!eclCols.has("settlement_status")) {
+          await executor.query("ALTER TABLE empty_cylinder_loads ADD COLUMN settlement_status ENUM('PENDING','PARTIAL','SETTLED') NOT NULL DEFAULT 'PENDING'");
+        }
+        if (!eclCols.has("amount_paid")) {
+          await executor.query("ALTER TABLE empty_cylinder_loads ADD COLUMN amount_paid DECIMAL(12,2) NOT NULL DEFAULT 0.00");
+        }
+        if (!eclCols.has("settled_by")) {
+          await executor.query("ALTER TABLE empty_cylinder_loads ADD COLUMN settled_by INT NULL");
+        }
+        if (!eclCols.has("settled_at")) {
+          await executor.query("ALTER TABLE empty_cylinder_loads ADD COLUMN settled_at TIMESTAMP NULL");
+        }
+        if (!eclCols.has("cashier_remarks")) {
+          await executor.query("ALTER TABLE empty_cylinder_loads ADD COLUMN cashier_remarks TEXT NULL");
+        }
+      }
+      const ecliCols = await getColSet("empty_cylinder_load_items");
+      if (ecliCols.size) {
+        if (!ecliCols.has("purchase_amount")) {
+          await executor.query("ALTER TABLE empty_cylinder_load_items ADD COLUMN purchase_amount DECIMAL(12,2) NULL");
+        }
+        if (!ecliCols.has("gst_rate")) {
+          await executor.query("ALTER TABLE empty_cylinder_load_items ADD COLUMN gst_rate DECIMAL(5,2) NULL");
+        }
+        if (!ecliCols.has("taxable_value")) {
+          await executor.query("ALTER TABLE empty_cylinder_load_items ADD COLUMN taxable_value DECIMAL(12,2) NULL");
+        }
+        if (!ecliCols.has("gst_amount")) {
+          await executor.query("ALTER TABLE empty_cylinder_load_items ADD COLUMN gst_amount DECIMAL(12,2) NULL");
+        }
+      }
+      const pcpCols = await getColSet("purchase_credit_payments");
+      if (pcpCols.size) {
+        const srcType = String(pcpCols.get("source_type") || "").toUpperCase();
+        if (!srcType.includes("'RETURN'")) {
+          await executor.query(
+            "ALTER TABLE purchase_credit_payments MODIFY COLUMN source_type ENUM('DRIVER','OFFICE','RETURN') NOT NULL"
+          );
+        }
+      }
+
+      // --- Dec 29 PDF Req 11: Preserve customer/complaint link on defective stock transactions ---
+      const stCols = await getColSet("stock_transactions");
+      if (stCols.size) {
+        if (!stCols.has("customer_id")) {
+          await executor.query("ALTER TABLE stock_transactions ADD COLUMN customer_id INT NULL");
+        }
+        if (!stCols.has("complaint_id")) {
+          await executor.query("ALTER TABLE stock_transactions ADD COLUMN complaint_id INT NULL");
+        }
+      }
+
+      // --- Dec 29 PDF Req 13: Driver complaint rejection status & audit fields ---
+      const ccCols2 = await getColSet("customer_complaints");
+      if (ccCols2.size) {
+        const statusType = String(ccCols2.get("status") || "").toUpperCase();
+        if (statusType.includes("ENUM") && !statusType.includes("'REJECTED'")) {
+          await executor.query(
+            "ALTER TABLE customer_complaints MODIFY COLUMN status ENUM('OPEN','IN_PROGRESS','RESOLVED','REJECTED') NOT NULL DEFAULT 'OPEN'"
+          );
+        }
+        if (!ccCols2.has("rejected_at")) {
+          await executor.query("ALTER TABLE customer_complaints ADD COLUMN rejected_at TIMESTAMP NULL");
+        }
+        if (!ccCols2.has("rejected_by")) {
+          await executor.query("ALTER TABLE customer_complaints ADD COLUMN rejected_by INT NULL");
+        }
+        if (!ccCols2.has("rejection_reason")) {
+          await executor.query("ALTER TABLE customer_complaints ADD COLUMN rejection_reason TEXT NULL");
+        }
+      }
 
       migrated = true;
       console.log("Schema migration successfully completed.");

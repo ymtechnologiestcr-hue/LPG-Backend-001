@@ -1,10 +1,10 @@
 /**
  * Converts a MySQL TIMESTAMP/DATETIME expression to IST (+05:30) using the
- * active session timezone so pools configured with `+05:30` are never
- * double-shifted while UTC/SYSTEM sessions still convert accurately.
+ * live session UTC offset (works without timezone tables and never
+ * double-shifts if @@session.time_zone is 'SYSTEM' on an IST host).
  */
 export const toIstSql = (expr) =>
-  `CONVERT_TZ(${expr}, IF(@@session.time_zone = 'SYSTEM', '+00:00', @@session.time_zone), '+05:30')`;
+  `DATE_ADD(${expr}, INTERVAL (330 - TIMESTAMPDIFF(MINUTE, UTC_TIMESTAMP(), NOW())) MINUTE)`;
 
 export const getTodayIstSql = () => toIstSql("NOW()");
 

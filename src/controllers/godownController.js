@@ -1501,6 +1501,7 @@ export const getCylinderProducts = async (req, res) => {
           p.type,
           c.name AS category_name,
           COALESCE(SUM(s.empty_quantity), 0) AS empty_available,
+          COALESCE(SUM(s.system_empty_quantity), 0) AS system_empty_available,
           COALESCE(SUM(s.defective_quantity), 0) AS defective_available
         FROM products p
         LEFT JOIN categories c ON c.id = p.category_id
@@ -1508,7 +1509,7 @@ export const getCylinderProducts = async (req, res) => {
         WHERE ${getAgencyProductSqlFilter("p")}
           AND ${getGodownVisibleProductFilter("p", "c")}
         GROUP BY p.id, p.name, p.type, c.name
-        HAVING COALESCE(SUM(s.empty_quantity), 0) > 0
+        HAVING COALESCE(SUM(s.system_empty_quantity), 0) > 0
            OR COALESCE(SUM(s.defective_quantity), 0) > 0
         ORDER BY p.type ASC, p.name ASC
         `,
@@ -1527,7 +1528,9 @@ export const getCylinderProducts = async (req, res) => {
               id: item.id,
               name: item.name,
               category: item.category_name,
-              emptyAvailable: Number(item.empty_available || 0),
+              emptyAvailable: Number(item.system_empty_available || 0),
+              systemEmptyAvailable: Number(item.system_empty_available || 0),
+              physicalEmptyAvailable: Number(item.empty_available || 0),
               defectiveAvailable: Number(item.defective_available || 0),
             })),
           commercial: dispatchRows
@@ -1539,7 +1542,9 @@ export const getCylinderProducts = async (req, res) => {
               id: item.id,
               name: item.name,
               category: item.category_name,
-              emptyAvailable: Number(item.empty_available || 0),
+              emptyAvailable: Number(item.system_empty_available || 0),
+              systemEmptyAvailable: Number(item.system_empty_available || 0),
+              physicalEmptyAvailable: Number(item.empty_available || 0),
               defectiveAvailable: Number(item.defective_available || 0),
             })),
         },
@@ -1763,10 +1768,11 @@ export const createStockOutLoad = async (req, res) => {
       const defectiveQty = Number(item.defective_quantity || 0);
 
       if (emptyQty > 0) {
+        // Req 7: Link stock-out empty max to system_empty_quantity rather than physical empty_quantity
         const availableEmpty = await getStockMetricTotalForUpdate(
           connection,
           productId,
-          "empty_quantity",
+          "system_empty_quantity",
           req.user.agency_id
         );
 
@@ -1774,7 +1780,7 @@ export const createStockOutLoad = async (req, res) => {
           await connection.rollback();
           return res.status(400).json({
             success: false,
-            message: `Only ${availableEmpty} empty cylinder(s) available for product ${productId}`,
+            message: `Only ${availableEmpty} system empty cylinder(s) available for product ${productId}`,
           });
         }
       }
@@ -2218,6 +2224,8 @@ export const getDefectiveLoads = async (req, res) => {
         COALESCE(st.stock_from, CASE WHEN st.driver_id IS NOT NULL THEN 'driver' ELSE 'godown' END) AS stock_from,
         st.isApproved,
         st.driver_id,
+        st.customer_id,
+        st.complaint_id,
         st.product_id,
         st.quantity,
         st.created_at,
@@ -2225,11 +2233,14 @@ export const getDefectiveLoads = async (req, res) => {
         p.name AS product_name,
         p.type AS product_type,
         d.vehicle_number,
-        u.name AS driver_name
+        u.name AS driver_name,
+        cu.name AS customer_name,
+        cu.consumer_number AS consumer_number
       FROM stock_transactions st
       JOIN products p ON p.id = st.product_id
       LEFT JOIN drivers d ON d.id = st.driver_id
       LEFT JOIN users u ON u.id = d.user_id
+      LEFT JOIN users cu ON cu.id = st.customer_id
       WHERE COALESCE(st.is_defective, 0) = 1
         AND COALESCE(st.isApproved, 0) <> 2
         AND st.type IN ('PURCHASE_RETURN', 'EMPTY_RETURN')
@@ -2253,6 +2264,10 @@ export const getDefectiveLoads = async (req, res) => {
           isApproved: Number(row.isApproved || 0),
           driver_id: row.driver_id || null,
           driver_name: row.driver_name || null,
+          customer_id: row.customer_id || null,
+          customer_name: row.customer_name || null,
+          consumer_number: row.consumer_number || null,
+          complaint_id: row.complaint_id || null,
           created_at: row.created_at,
           load_date: row.load_date,
           items: [],
@@ -2319,6 +2334,10 @@ export const getDefectiveLoads = async (req, res) => {
         canCancel: !isPending && isGodownLog,
         items: row.items,
         products: row.items.map((i) => `${i.item} x${i.quantity}`).join(", "),
+        customerId: row.customer_id || null,
+        customerName: row.customer_name || null,
+        consumerNumber: row.consumer_number || null,
+        complaintId: row.complaint_id || null,
       };
     });
 
@@ -3299,37 +3318,27 @@ export const getReturnsToday = async (req, res) => {
       [agencyId, agencyId, agencyId, ...dateParams]
     );
 
+    // Index rows once, preserving the query's newest-first order within each driver.
+    const rowsByDriver = new Map();
+    for (const row of rows) {
+      const id = Number(row.driver_id);
+      if (!rowsByDriver.has(id)) rowsByDriver.set(id, []);
+      rowsByDriver.get(id).push(row);
+    }
+
     const data = drivers.map((driver) => {
-      const driverRows = rows.filter(
-        (row) => Number(row.driver_id) === Number(driver.driver_id)
-      );
-
-      const emptyItems = driverRows.filter(
-        (row) => row.type === "EMPTY_RETURN"
-      );
-
-      const normalItems = driverRows.filter(
-        (row) => row.type === "PURCHASE_RETURN" && Number(row.is_defective) === 0
-      );
-
-      const defectiveItems = driverRows.filter(
-        (row) => row.type === "PURCHASE_RETURN" && Number(row.is_defective) === 1
-      );
-
-      const totalEmpty = emptyItems.reduce(
-        (sum, row) => sum + Number(row.quantity || 0),
-        0
-      );
-
-      const totalNormal = normalItems.reduce(
-        (sum, row) => sum + Number(row.quantity || 0),
-        0
-      );
-
-      const totalDefective = defectiveItems.reduce(
-        (sum, row) => sum + Number(row.quantity || 0),
-        0
-      );
+      const driverRows = rowsByDriver.get(Number(driver.driver_id)) || [];
+      let totalEmpty = 0;
+      let totalNormal = 0;
+      let totalDefective = 0;
+      for (const row of driverRows) {
+        const quantity = Number(row.quantity || 0);
+        if (row.type === "EMPTY_RETURN") totalEmpty += quantity;
+        else if (row.type === "PURCHASE_RETURN") {
+          if (Number(row.is_defective) === 0) totalNormal += quantity;
+          if (Number(row.is_defective) === 1) totalDefective += quantity;
+        }
+      }
 
       const total = totalEmpty + totalNormal + totalDefective;
 
@@ -4526,7 +4535,7 @@ export const reviewDefectiveLoad = async (req, res) => {
 
     const [rows] = await connection.execute(
       `
-      SELECT id, product_id, quantity, isApproved, driver_id
+      SELECT id, product_id, quantity, isApproved, driver_id, reference_id, customer_id, complaint_id
       FROM stock_transactions
       WHERE (reference_id = ? OR id = ?)
         AND agency_id = ?
@@ -4588,9 +4597,9 @@ export const reviewDefectiveLoad = async (req, res) => {
           [
             agencyId,
             Number(row.id),
-            referenceId,
+            row.reference_id || referenceId,
             pid,
-            req.body?.customer_id || req.body?.customerId || null,
+            req.body?.customer_id || req.body?.customerId || row.customer_id || null,
             row.driver_id ? Number(row.driver_id) : null,
             effDamageType,
             effSerial,

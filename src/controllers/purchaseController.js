@@ -96,10 +96,10 @@ const formatTripStatus = (status) => {
   }
 };
 
-const allocateNextSequence = async (connection, table, column, agencyId) => {
+const allocateNextSequence = async (connection, table, column, agencyId, extraWhere = "", extraParams = []) => {
   const [rows] = await connection.query(
-    `SELECT COALESCE(MAX(${column}), 0) + 1 AS next_num FROM ${table} WHERE agency_id = ? FOR UPDATE`,
-    [Number(agencyId || 1)],
+    `SELECT COALESCE(MAX(${column}), 0) + 1 AS next_num FROM ${table} WHERE agency_id = ? ${extraWhere} FOR UPDATE`,
+    [Number(agencyId || 1), ...extraParams],
   );
   return Number(rows[0]?.next_num || 1);
 };
@@ -642,6 +642,7 @@ export const startPurchaseTrip = async (req, res) => {
       "purchase_trips",
       "trip_number",
       req.user.agency_id,
+      "AND COALESCE(trip_type, 'CYLINDER') = 'CYLINDER'",
     );
     const [result] = await connection.query(
       `
@@ -813,6 +814,7 @@ export const startEmptyCylinderTrip = async (req, res) => {
       "purchase_trips",
       "trip_number",
       req.user.agency_id,
+      "AND trip_type = 'EMPTY'",
     );
 
     const [result] = await connection.query(

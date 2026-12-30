@@ -51,13 +51,16 @@ test("LPG workflow corrections", { skip: !url }, async t => {
     "ALTER TABLE categories ADD is_office_only INT DEFAULT 0",
     "ALTER TABLE products ADD is_office_only INT DEFAULT 0",
     "ALTER TABLE purchase_trips ADD trip_number INT",
+    "ALTER TABLE purchase_loads ADD gst_rate DECIMAL(5,2), ADD gst_split_type ENUM('CGST_SGST','IGST'), ADD cgst_amount DECIMAL(12,2), ADD sgst_amount DECIMAL(12,2), ADD igst_amount DECIMAL(12,2)",
+    "ALTER TABLE purchase_load_items ADD gst_rate DECIMAL(5,2), ADD taxable_value DECIMAL(12,2), ADD gst_amount DECIMAL(12,2)",
+    "ALTER TABLE expenses ADD approved_at TIMESTAMP NULL, ADD approved_by INT",
     "ALTER TABLE purchase_loads ADD load_number INT, ADD invoice_amount DECIMAL(12,2), ADD taxable_value DECIMAL(12,2), ADD gst_amount DECIMAL(12,2), ADD settlement_mode VARCHAR(20), ADD settlement_status VARCHAR(20), ADD amount_paid DECIMAL(12,2), ADD cashier_remarks TEXT, ADD settled_at TIMESTAMP NULL, ADD settled_by INT",
     "ALTER TABLE sales ADD transportation_charge DECIMAL(10,2) DEFAULT 0, ADD transportation_charge_tax DECIMAL(10,2) DEFAULT 0, ADD booking_number VARCHAR(40), ADD is_complaint_replacement INT DEFAULT 0, ADD client_tx_id VARCHAR(80), ADD complaint_id INT, ADD amount_received DECIMAL(10,2), ADD pending_amount DECIMAL(10,2), ADD credit_status VARCHAR(20), MODIFY payment_method VARCHAR(20)",
     "CREATE TABLE user_job_profiles (user_id INT, vehicle_number VARCHAR(50))",
     "INSERT INTO user_job_profiles VALUES (1, 'TR-1')",
     "CREATE TABLE driver_sale_otps (agency_id INT, sale_id INT, otp TEXT, status VARCHAR(20))",
     "CREATE TABLE customer_new_connections (id INT, user_id INT, created_at TIMESTAMP, product_details TEXT, deposit_amount INT)",
-    "CREATE TABLE agencies (id INT, created_at TIMESTAMP)",
+    "CREATE TABLE agencies (id INT, created_at TIMESTAMP, state VARCHAR(50))",
     "INSERT INTO users (id, name, role, phone, consumer_number) VALUES (1,'Driver','PURCHASE_MANAGER',NULL,NULL),(2,'Customer','CUSTOMER','9876543210','12309'),(3,'Manager','GODOWN_MANAGER',NULL,NULL),(4,'Agent','DRIVER',NULL,NULL)",
     "INSERT INTO drivers (id, user_id) VALUES (4, 4)",
     "INSERT INTO stock_areas (id,name,address) VALUES (8,'Depot','Main')",
@@ -266,5 +269,70 @@ test("LPG workflow corrections", { skip: !url }, async t => {
     const refreshed = await call(expense.getExpensesDashboard, { actor, query: { mine: "true" } });
     assert.equal(refreshed.data[0].status, "APPROVED");
     assert.deepEqual((await call(cashier.getCashOutExpenseRequests)).data, []);
+  });
+
+  await t.test("driver history keeps days, line items and balances separate across pages", async t => {
+    await sql("INSERT INTO users (id, name, role) VALUES (51,'Bob','DRIVER'),(52,'Ana','DRIVER')");
+    await sql("INSERT INTO drivers (id, user_id) VALUES (51,51),(52,52)");
+    await sql(`INSERT INTO sales (id,driver_id,customer_id,status,payment_method,total_amount,created_at,delivered_at) VALUES
+      (501,51,2,'DELIVERED','CASH',10,'2025-01-01 12:00',NULL),
+      (502,51,2,'DELIVERED','CASH',20,'2025-01-02 23:59','2025-01-03 00:01'),
+      (503,51,2,'DELIVERED','ONLINE',30,'2025-01-03 09:00',NULL),
+      (504,51,2,'DELIVERED','CREDIT',40,'2025-01-03 09:00',NULL),
+      (505,52,2,'DELIVERED','ONLINE',50,'2025-01-03 12:00',NULL)`);
+    await sql(`INSERT INTO sales_items
+      (sale_id,product_id,status,quantity,delivered_qty,price,empty_cylinder_qty,empty_cylinder_status) VALUES
+      (501,1,'DELIVERED',1,1,10,5,'DELIVERED'),(502,2,'DELIVERED',2,2,10,2,'PARTIAL_DELIVERED'),
+      (503,1,'DELIVERED',3,3,10,1,'DELIVERED'),(504,2,'DELIVERED',4,4,10,0,'PENDING'),
+      (505,1,'DELIVERED',5,5,10,5,'DELIVERED')`);
+    await sql("INSERT INTO payments (id,sale_id,amount,method) VALUES (501,501,10,'CASH'),(502,502,20,'CASH')");
+    await sql(`INSERT INTO settlement_history (driver_id,sale_id,payment_id,method,amount,status,created_at) VALUES
+      (51,501,501,'CASH',10,'ASSIGNED','2025-01-01'),(51,502,502,'CASH',20,'SETTLED','2025-01-02')`);
+    await sql("INSERT INTO settlements (driver_id,settlement_date,status) VALUES (51,'2025-01-02','SETTLED')");
+    await sql(`INSERT INTO stock_transactions
+      (driver_id,stock_from,product_id,type,quantity,isApproved,is_defective,created_at,reference_id) VALUES
+      (51,'driver',1,'EMPTY_RETURN',1,1,0,'2025-01-01',NULL),
+      (51,'driver',1,'EMPTY_RETURN',2,1,0,'2025-01-02',NULL),
+      (51,'driver',1,'EMPTY_RETURN',4,0,0,'2025-01-03 10:00',NULL),
+      (51,'driver',1,'EMPTY_RETURN',9,0,0,'2025-01-03 11:00',503),
+      (51,'driver',1,'PURCHASE_RETURN',6,0,1,'2025-01-03 12:00',NULL),
+      (52,'driver',1,'PURCHASE_RETURN',3,0,0,'2025-01-03 13:00',NULL)`);
+
+    const params = { driverId: 51 };
+    const query = { startDate: "2025-01-01", endDate: "2025-01-04", limit: 2 };
+    // Count actual MySQL calls so a query per day cannot silently return.
+    const reads = [t.mock.method(db, "query"), t.mock.method(db, "execute")];
+    const countReads = () => reads.reduce((sum, read) => sum + read.mock.callCount(), 0);
+    const history = async (handler, page = 1, filters = query) => {
+      const before = countReads();
+      const { data } = await call(handler, { params, query: { ...filters, page } });
+      const budget = handler === driver.getDriverCollectionHistory ? 8 : 5;
+      assert.ok(countReads() - before <= budget, handler.name + " exceeded its query budget");
+      return data;
+    };
+    const profile = await history(driver.getDriverProfileHistory);
+    assert.deepEqual(profile.items.map(d => d.deliveries.map(x => x.saleId)), [[503, 504], [502]]);
+    assert.deepEqual(profile.items.map(d => d.totalAmount), [70, 20]);
+    assert.equal(profile.pagination.totalItems, 3);
+    const collections = await history(driver.getDriverCollectionHistory);
+    assert.deepEqual(collections.items.map(d => d.totalAmount), [70, 20]);
+    assert.deepEqual(collections.items[0].transactions.map(x => x.saleId), [504, 503]);
+    assert.equal(collections.items[0].summary.credit.amount, 40);
+    assert.equal(collections.items[1].summary.cash.status, "APPROVED");
+    assert.equal(collections.items[1].transactions[0].items[0].productId, 2);
+    for (const handler of [driver.getDriverCollectionHistory, driver.getDriverProfileHistory]) {
+      assert.deepEqual((await history(handler, 2)).items.map(d => d.totalAmount), [10]);
+      assert.deepEqual((await history(handler, 3)).items, []);
+    }
+    const range = { ...query, startDate: "2025-01-02" };
+    const empty = await history(driver.getDriverEmptyCylindersHistory, 1, range);
+    assert.deepEqual(empty.items.map(d => [d.carriedForward, d.collected, d.returned, d.inHand]),
+      [[2, 3, 0, 5], [4, 0, 2, 2]]);
+    assert.deepEqual(empty.items[0].collections.map(x => x.saleId), [502, 503]);
+    assert.deepEqual(empty.items[0].returns.map(x => x.quantity), [4]);
+    const pending = (await call(godown.getReturnsToday, { query: range })).data;
+    assert.deepEqual(pending.map(d => [d.driver_id, d.empty, d.normal, d.defective, d.total]),
+      [[52, 0, 3, 0, 3], [51, 4, 0, 6, 10]]);
+    assert.deepEqual(pending[1].items.map(x => x.condition), ["defective", "empty"]);
   });
 });

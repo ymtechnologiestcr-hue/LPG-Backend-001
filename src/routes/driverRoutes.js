@@ -5,7 +5,7 @@ import { createDriver, getDriverDeliveriesApp, markSaleAsDelivered, createDriver
 getDriverEmptyCylindersToday, getDriverEmptyCylindersHistory, approveTodayEmptyCylinderReturns, getDriverProfileHistory,
 searchProductsForDriverApp, findCustomerForDriverApp, lookupBookingForDriverApp, getAllocatedCylinders, getDriverDeliveryDetails, createInHandRequest,
     createEmptyCylinderReturnRequest, getAllocatedBatchDetail, getAvailableBatchesForDriver, findBookingCustomer,
-createBookingCustomer, createDriverBooking, getDriverBookings, cancelDriverBooking, getDriverReturnableEmptyProducts, createDriverReturn, getDriverAssignedComplaints, acceptDriverComplaint} from "../controllers/driverController.js";
+createBookingCustomer, createDriverBooking, getDriverBookings, cancelDriverBooking, getDriverReturnableEmptyProducts, createDriverReturn, getDriverAssignedComplaints, acceptDriverComplaint, rejectDriverComplaint} from "../controllers/driverController.js";
 
 const router = express.Router();
 
@@ -43,5 +43,6 @@ router.get("/:driverId/bookings", getDriverBookings);
 router.put("/bookings/:saleId/cancel", cancelDriverBooking);
 router.get("/:driverId/complaints", getDriverAssignedComplaints);
 router.put("/complaints/:complaintId/accept", acceptDriverComplaint);
+router.put("/complaints/:complaintId/reject", rejectDriverComplaint);
 
 export default router;

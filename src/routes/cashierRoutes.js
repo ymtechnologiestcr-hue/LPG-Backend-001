@@ -47,6 +47,8 @@ import {
   getCashierPurchaseCatalog,
   getCashierDriverPurchases,
   settleCashierDriverPurchase,
+  getCashierPurchaseReturns,
+  settleCashierPurchaseReturn,
   getCashierOfficePurchases,
   createCashierOfficePurchase,
   settleCashierPurchaseCredit,
@@ -99,6 +101,8 @@ router.get("/credit-sales/:saleId/history", getCashierCreditSalePaymentHistory);
 router.get("/purchases/catalog", getCashierPurchaseCatalog);
 router.get("/purchases/driver", getCashierDriverPurchases);
 router.post("/purchases/driver/:loadId/settle", settleCashierDriverPurchase);
+router.get("/purchases/return", getCashierPurchaseReturns);
+router.post("/purchases/return/:loadId/settle", settleCashierPurchaseReturn);
 router.get("/purchases/office", getCashierOfficePurchases);
 router.post("/purchases/office", createCashierOfficePurchase);
 router.post("/purchases/credit/settle", settleCashierPurchaseCredit);

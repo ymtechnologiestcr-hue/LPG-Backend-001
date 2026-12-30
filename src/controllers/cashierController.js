@@ -297,6 +297,10 @@ const ensureExpensePaymentColumns = async (connection) => {
       "ALTER TABLE expenses ADD COLUMN payment_mode enum('CASH','UPI','CARD','BANK_TRANSFER') DEFAULT NULL AFTER status",
     payment_reference:
       "ALTER TABLE expenses ADD COLUMN payment_reference varchar(120) DEFAULT NULL AFTER payment_mode",
+    approved_at:
+      "ALTER TABLE expenses ADD COLUMN approved_at TIMESTAMP NULL",
+    approved_by:
+      "ALTER TABLE expenses ADD COLUMN approved_by INT NULL",
   };
 
   const [rows] = await connection.query(
@@ -305,7 +309,7 @@ const ensureExpensePaymentColumns = async (connection) => {
     FROM information_schema.COLUMNS
     WHERE TABLE_SCHEMA = DATABASE()
       AND TABLE_NAME = 'expenses'
-      AND COLUMN_NAME IN ('payment_mode', 'payment_reference')
+      AND COLUMN_NAME IN ('payment_mode', 'payment_reference', 'approved_at', 'approved_by')
     `,
   );
 
@@ -424,9 +428,9 @@ const makeRangeDateCond = (startDate, endDate) => (dateExpr) => {
 // = latest of last close / last start). Right after a Close Day or a Start Day
 // this returns nothing, so the running totals restart from 0 and only accumulate
 // as new activity happens on the freshly opened day.
-const makeSinceCloseDateCond = (anchorAt) => (dateExpr) => {
+const makeSinceCloseDateCond = (anchorAt) => (dateExpr, sinceCloseExpr = null) => {
   if (anchorAt) {
-    return { sql: `AND ${dateExpr} > ?`, params: [anchorAt] };
+    return { sql: `AND ${sinceCloseExpr || dateExpr} > ?`, params: [anchorAt] };
   }
   return { sql: `AND DATE(${dateExpr}) = CURDATE()`, params: [] };
 };
@@ -485,12 +489,13 @@ const getCashLedger = async (connection, makeDateCond, agency_id) => {
   const ncC = makeDateCond("nc.approved_at");
   const cnC = makeDateCond("cnc.paid_at");
   const crC = makeDateCond("cr.created_at");
-  const expC = makeDateCond("e.created_at");
-  const oeC = makeDateCond("COALESCE(oe.expense_date, oe.created_at, oe.updated_at)");
+  const expC = makeDateCond("COALESCE(e.approved_at, e.created_at)");
+  const oeC = makeDateCond("COALESCE(oe.expense_date, oe.created_at, oe.updated_at)", "COALESCE(oe.created_at, oe.updated_at)");
   const tvC = makeDateCond("t.updated_at");
   const plC = makeDateCond("COALESCE(pl.settled_at, pl.created_at)");
-  const opC = makeDateCond("COALESCE(op.purchase_date, op.created_at)");
-  const pcpC = makeDateCond("COALESCE(pcp.payment_date, pcp.created_at)");
+  const opC = makeDateCond("COALESCE(op.purchase_date, op.created_at)", "op.created_at");
+  const pcpC = makeDateCond("COALESCE(pcp.payment_date, pcp.created_at)", "pcp.created_at");
+  const eclC = makeDateCond("COALESCE(ecl.settled_at, ecl.created_at)");
 
   // Execute all independent aggregation streams concurrently via pool
   const [
@@ -507,6 +512,8 @@ const getCashLedger = async (connection, makeDateCond, agency_id) => {
     [pl],
     [op],
     [pcp],
+    [eclRet],
+    [eclCred],
   ] = await Promise.all([
     // Driver settlements use the ACTUAL handover mode (`sh.method`):
     // CASH -> cash, UPI/BANK_TRANSFER -> bank, ONLINE/CARD -> online
@@ -645,10 +652,31 @@ const getCashLedger = async (connection, makeDateCond, agency_id) => {
               COALESCE(SUM(pcp.amount), 0) AS total,
               COUNT(*) AS cnt
        FROM purchase_credit_payments pcp
-       WHERE pcp.agency_id = ? ${pcpC.sql}`,
+       WHERE pcp.agency_id = ? AND pcp.source_type IN ('DRIVER', 'OFFICE') ${pcpC.sql}`,
+      [agency_id, ...pcpC.params],
+    ).catch(() => [[{ cash: 0, bank: 0, total: 0, cnt: 0 }]]),
+    db.query(
+      `SELECT COALESCE(SUM(CASE WHEN ecl.settlement_mode = 'CASH' THEN ecl.invoice_amount ELSE 0 END), 0) AS cash,
+              COALESCE(SUM(CASE WHEN ecl.settlement_mode = 'BANK' THEN ecl.invoice_amount ELSE 0 END), 0) AS bank,
+              COALESCE(SUM(ecl.invoice_amount), 0) AS total,
+              COUNT(*) AS cnt
+       FROM empty_cylinder_loads ecl
+       WHERE ecl.agency_id = ? AND ecl.settlement_mode IN ('CASH', 'BANK') AND ecl.invoice_amount IS NOT NULL ${eclC.sql}`,
+      [agency_id, ...eclC.params],
+    ).catch(() => [[{ cash: 0, bank: 0, total: 0, cnt: 0 }]]),
+    db.query(
+      `SELECT COALESCE(SUM(CASE WHEN pcp.payment_mode = 'CASH' THEN pcp.amount ELSE 0 END), 0) AS cash,
+              COALESCE(SUM(CASE WHEN pcp.payment_mode = 'BANK' THEN pcp.amount ELSE 0 END), 0) AS bank,
+              COALESCE(SUM(pcp.amount), 0) AS total,
+              COUNT(*) AS cnt
+       FROM purchase_credit_payments pcp
+       WHERE pcp.agency_id = ? AND pcp.source_type = 'RETURN' ${pcpC.sql}`,
       [agency_id, ...pcpC.params],
     ).catch(() => [[{ cash: 0, bank: 0, total: 0, cnt: 0 }]]),
   ]);
+
+  const purRet = eclRet[0] || { total: 0, cash: 0, bank: 0, cnt: 0 };
+  const purRetCred = eclCred[0] || { total: 0, cash: 0, bank: 0, cnt: 0 };
 
   const cashIn = {
     cash:
@@ -657,7 +685,9 @@ const getCashLedger = async (connection, makeDateCond, agency_id) => {
       num(pr[0]?.cash) +
       num(nc[0]?.cash) +
       num(cn[0]?.cash) +
-      num(cr[0]?.cash),
+      num(cr[0]?.cash) +
+      num(purRet.cash) +
+      num(purRetCred.cash),
     online:
       num(drv[0]?.online) +
       num(onl[0]?.online) +
@@ -672,7 +702,9 @@ const getCashLedger = async (connection, makeDateCond, agency_id) => {
       num(pr[0]?.bank) +
       num(nc[0]?.bank) +
       num(cn[0]?.bank) +
-      num(cr[0]?.bank),
+      num(cr[0]?.bank) +
+      num(purRet.bank) +
+      num(purRetCred.bank),
     count:
       num(drv[0]?.cnt) +
       num(onl[0]?.cnt) +
@@ -680,7 +712,9 @@ const getCashLedger = async (connection, makeDateCond, agency_id) => {
       num(pr[0]?.cnt) +
       num(nc[0]?.cnt) +
       num(cn[0]?.cnt) +
-      num(cr[0]?.cnt),
+      num(cr[0]?.cnt) +
+      num(purRet.cnt) +
+      num(purRetCred.cnt),
   };
   cashIn.total = cashIn.cash + cashIn.online + cashIn.bank;
 
@@ -930,7 +964,7 @@ export const getCashierDashboard = async (req, res) => {
     const rangeParams = hasRange ? [startDate, endDate] : [];
 
     const expenseWhereClause = hasRange
-      ? "WHERE e.agency_id = ? AND DATE(e.created_at) BETWEEN ? AND ?"
+      ? "WHERE e.agency_id = ? AND DATE(COALESCE(e.approved_at, e.created_at)) BETWEEN ? AND ?"
       : "WHERE e.agency_id = ?";
     const pendingExpenseDateClause = hasRange
       ? "AND e.agency_id = ? AND DATE(e.created_at) BETWEEN ? AND ?"
@@ -3923,7 +3957,7 @@ export const getCashOutExpenseRequests = async (req, res) => {
       `
       SELECT
         COALESCE(SUM(CASE WHEN e.status = 'PENDING' THEN 1 ELSE 0 END), 0) AS pendingApprovals,
-        COALESCE(SUM(CASE WHEN e.status = 'APPROVED' AND DATE(e.created_at) = CURDATE() THEN e.amount ELSE 0 END), 0) AS approvedToday
+        COALESCE(SUM(CASE WHEN e.status = 'APPROVED' AND DATE(COALESCE(e.approved_at, e.created_at)) = CURDATE() THEN e.amount ELSE 0 END), 0) AS approvedToday
       FROM expenses e
       INNER JOIN users u ON u.id = e.created_by
       WHERE u.role IN ('PURCHASE_MANAGER', 'GODOWN_MANAGER') AND e.agency_id = ?
@@ -4087,25 +4121,28 @@ export const reviewCashOutExpenseRequest = async (req, res) => {
     }
 
     let savedViaColumns = false;
+    let updateResult = null;
 
     try {
       if (status === "APPROVED") {
-        await connection.query(
+        [updateResult] = await connection.query(
           `
           UPDATE expenses
           SET status = ?,
               payment_mode = ?,
-              payment_reference = ?
-          WHERE id = ? AND agency_id = ?
+              payment_reference = ?,
+              approved_at = NOW(),
+              approved_by = ?
+          WHERE id = ? AND agency_id = ? AND status = 'PENDING'
           `,
-          [status, paymentMode, transactionId || null, expenseId, req.user.agency_id],
+          [status, paymentMode, transactionId || null, req.user?.id || null, expenseId, req.user.agency_id],
         );
       } else {
-        await connection.query(
+        [updateResult] = await connection.query(
           `
           UPDATE expenses
           SET status = ?
-          WHERE id = ? AND agency_id = ?
+          WHERE id = ? AND agency_id = ? AND status = 'PENDING'
           `,
           [status, expenseId, req.user.agency_id],
         );
@@ -4127,25 +4164,32 @@ export const reviewCashOutExpenseRequest = async (req, res) => {
           .filter(Boolean)
           .join(" ");
 
-        await connection.query(
+        [updateResult] = await connection.query(
           `
           UPDATE expenses
           SET status = ?,
               description = ?
-          WHERE id = ? AND agency_id = ?
+          WHERE id = ? AND agency_id = ? AND status = 'PENDING'
           `,
           [status, nextDescription, expenseId, req.user.agency_id],
         );
       } else {
-        await connection.query(
+        [updateResult] = await connection.query(
           `
           UPDATE expenses
           SET status = ?
-          WHERE id = ? AND agency_id = ?
+          WHERE id = ? AND agency_id = ? AND status = 'PENDING'
           `,
           [status, expenseId, req.user.agency_id],
         );
       }
+    }
+
+    if (!updateResult?.affectedRows) {
+      return res.status(409).json({
+        success: false,
+        message: "Expense request has already been reviewed",
+      });
     }
 
     return res.status(200).json({
@@ -4885,13 +4929,13 @@ export const getCashFlowEntriesByDate = async (req, res) => {
         e.amount,
         ${ePaymentMode} as payment_mode,
         'OUT' as direction,
-        e.created_at as timestamp,
+        COALESCE(e.approved_at, e.created_at) as timestamp,
         COALESCE(e.description, e.category, 'Driver Expense') as description,
         COALESCE(u.name, 'Driver') as payee,
         COALESCE(u.name, 'Driver') as source
       FROM expenses e
       LEFT JOIN users u ON u.id = e.created_by
-      WHERE e.status = 'APPROVED' AND DATE(e.created_at) = ? AND e.agency_id = ?
+      WHERE e.status = 'APPROVED' AND DATE(COALESCE(e.approved_at, e.created_at)) = ? AND e.agency_id = ?
 
       UNION ALL
 
@@ -4909,7 +4953,7 @@ export const getCashFlowEntriesByDate = async (req, res) => {
         COALESCE(oe.category, 'Office Expense') as source
       FROM office_expenses oe
       LEFT JOIN users u ON u.id = oe.admin_id
-      WHERE DATE(COALESCE(oe.created_at, oe.updated_at)) = ? AND oe.agency_id = ? ${oeStatusFilter}
+      WHERE DATE(COALESCE(oe.expense_date, oe.created_at, oe.updated_at)) = ? AND oe.agency_id = ? ${oeStatusFilter}
 
       UNION ALL
 
@@ -4929,6 +4973,85 @@ export const getCashFlowEntriesByDate = async (req, res) => {
       LEFT JOIN users u ON u.id = t.existing_customer_id
       WHERE t.status = 'APPROVED' AND DATE(t.updated_at) = ? AND t.agency_id = ?
 
+      UNION ALL
+
+      SELECT
+        'DRIVER_PURCHASE' as type,
+        CONCAT('Load-', COALESCE(pl.load_number, pl.id)) as expense_name,
+        'Driver Purchase' as category,
+        pl.id as reference_id,
+        pl.invoice_amount as amount,
+        pl.settlement_mode as payment_mode,
+        'OUT' as direction,
+        COALESCE(pl.settled_at, pl.created_at) as timestamp,
+        CONCAT('Driver Purchase ', COALESCE(pl.invoice_number, CONCAT('Load-', pl.id))) as description,
+        COALESCE(u.name, 'Purchase Driver') as payee,
+        'Driver Purchase' as source
+      FROM purchase_loads pl
+      LEFT JOIN users u ON u.id = pl.created_by
+      WHERE pl.agency_id = ?
+        AND pl.settlement_mode IN ('CASH', 'BANK')
+        AND pl.invoice_amount IS NOT NULL
+        AND DATE(COALESCE(pl.settled_at, pl.created_at)) = ?
+
+      UNION ALL
+
+      SELECT
+        'OFFICE_PURCHASE' as type,
+        COALESCE(op.purchase_number, CONCAT('OP-', op.id)) as expense_name,
+        'Office Purchase' as category,
+        op.id as reference_id,
+        op.total_amount as amount,
+        op.settlement_mode as payment_mode,
+        'OUT' as direction,
+        COALESCE(op.created_at, op.purchase_date) as timestamp,
+        CONCAT(COALESCE(op.item_name, 'Office Purchase'), IF(op.party_name IS NOT NULL AND op.party_name <> '', CONCAT(' - ', op.party_name), '')) as description,
+        COALESCE(op.party_name, 'Supplier') as payee,
+        'Office Purchase' as source
+      FROM office_purchases op
+      WHERE op.agency_id = ?
+        AND op.settlement_mode IN ('CASH', 'BANK')
+        AND DATE(COALESCE(op.purchase_date, op.created_at)) = ?
+
+      UNION ALL
+
+      SELECT
+        CASE WHEN pcp.source_type = 'RETURN' THEN 'PURCHASE_RETURN_SETTLEMENT' ELSE 'PURCHASE_CREDIT_PAYMENT' END as type,
+        CONCAT(pcp.source_type, ' #', pcp.reference_id) as expense_name,
+        CASE WHEN pcp.source_type = 'RETURN' THEN 'Purchase Return Credit' ELSE 'Credit Settlement' END as category,
+        pcp.id as reference_id,
+        pcp.amount as amount,
+        pcp.payment_mode as payment_mode,
+        CASE WHEN pcp.source_type = 'RETURN' THEN 'IN' ELSE 'OUT' END as direction,
+        COALESCE(pcp.created_at, pcp.payment_date) as timestamp,
+        COALESCE(pcp.notes, CONCAT('Credit Settlement (', pcp.source_type, ' #', pcp.reference_id, ')')) as description,
+        COALESCE(pcp.payment_reference, pcp.source_type) as payee,
+        CASE WHEN pcp.source_type = 'RETURN' THEN 'Purchase Return' ELSE 'Credit Settlement' END as source
+      FROM purchase_credit_payments pcp
+      WHERE pcp.agency_id = ?
+        AND DATE(COALESCE(pcp.payment_date, pcp.created_at)) = ?
+
+      UNION ALL
+
+      SELECT
+        'PURCHASE_RETURN' as type,
+        CONCAT('RET-', COALESCE(ecl.load_number, ecl.id)) as expense_name,
+        'Purchase Return' as category,
+        ecl.id as reference_id,
+        ecl.invoice_amount as amount,
+        ecl.settlement_mode as payment_mode,
+        'IN' as direction,
+        COALESCE(ecl.settled_at, ecl.created_at) as timestamp,
+        CONCAT('Purchase Return ', COALESCE(ecl.erv_number, CONCAT('Load-', ecl.id))) as description,
+        COALESCE(u.name, 'Purchase Driver') as payee,
+        'Purchase Return' as source
+      FROM empty_cylinder_loads ecl
+      LEFT JOIN users u ON u.id = ecl.purchase_manager_id
+      WHERE ecl.agency_id = ?
+        AND ecl.settlement_mode IN ('CASH', 'BANK')
+        AND ecl.invoice_amount IS NOT NULL
+        AND DATE(COALESCE(ecl.settled_at, ecl.created_at)) = ?
+
       ORDER BY timestamp DESC
     `;
 
@@ -4942,7 +5065,11 @@ export const getCashFlowEntriesByDate = async (req, res) => {
       date, req.user.agency_id,
       date, req.user.agency_id,
       date, req.user.agency_id,
-      date, req.user.agency_id
+      date, req.user.agency_id,
+      req.user.agency_id, date,
+      req.user.agency_id, date,
+      req.user.agency_id, date,
+      req.user.agency_id, date,
     ];
     const [entries] = await connection.query(query, params);
     const orderedEntries = entries.sort((left, right) => {

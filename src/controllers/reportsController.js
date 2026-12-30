@@ -340,8 +340,10 @@ export const getOtpVerificationReport = async (req, res) => {
         COUNT(CASE WHEN dso.otp = '' OR dso.otp IS NULL THEN 1 END) AS skipped_otps
       FROM driver_sale_otps dso
       INNER JOIN sales s ON s.id = dso.sale_id
+      LEFT JOIN customer_complaints cc ON cc.id = s.complaint_id
       WHERE (s.agency_id = ? OR dso.agency_id = ?)
         AND dso.created_at BETWEEN ? AND ?
+        AND NOT (COALESCE(s.is_complaint_replacement, 0) = 1 AND UPPER(COALESCE(cc.issue_type, '')) = 'LEAKAGE')
       `,
       [agencyId, agencyId, start, end]
     );
@@ -375,11 +377,13 @@ export const getOtpVerificationReport = async (req, res) => {
         dso.status
       FROM driver_sale_otps dso
       INNER JOIN sales s ON s.id = dso.sale_id
+      LEFT JOIN customer_complaints cc ON cc.id = s.complaint_id
       LEFT JOIN users cu ON cu.id = s.customer_id
       LEFT JOIN drivers d ON d.id = s.driver_id
       LEFT JOIN users du ON du.id = d.user_id
       WHERE (s.agency_id = ? OR dso.agency_id = ?)
         AND dso.created_at BETWEEN ? AND ?
+        AND NOT (COALESCE(s.is_complaint_replacement, 0) = 1 AND UPPER(COALESCE(cc.issue_type, '')) = 'LEAKAGE')
       ORDER BY dso.created_at DESC, dso.id DESC
       `,
       [agencyId, agencyId, start, end]

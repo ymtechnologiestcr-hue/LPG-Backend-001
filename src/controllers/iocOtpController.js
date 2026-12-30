@@ -73,9 +73,11 @@ export const getIocOtpSummary = async (req, res) => {
         COUNT(CASE WHEN dso.status = 'PENDING' THEN 1 END) AS all_pending
       FROM driver_sale_otps dso
       INNER JOIN sales s ON s.id = dso.sale_id
+      LEFT JOIN customer_complaints cc ON cc.id = s.complaint_id
       LEFT JOIN drivers d ON d.id = s.driver_id
       LEFT JOIN users du ON du.id = d.user_id
       WHERE (s.agency_id = ? OR dso.agency_id = ? OR du.agency_id = ?)
+        AND NOT (COALESCE(s.is_complaint_replacement, 0) = 1 AND UPPER(COALESCE(cc.issue_type, '')) = 'LEAKAGE')
     `, [agencyId, agencyId, agencyId]);
 
     const summary = rows[0] || {};
@@ -331,6 +333,7 @@ const buildOtpSelectSql = (whereClause) => `
     ) AS category
   FROM driver_sale_otps dso
   INNER JOIN sales s ON s.id = dso.sale_id
+  LEFT JOIN customer_complaints cc ON cc.id = s.complaint_id
   LEFT JOIN users cu ON cu.id = s.customer_id
   LEFT JOIN drivers d ON d.id = s.driver_id
   LEFT JOIN users du ON du.id = d.user_id
@@ -347,7 +350,10 @@ export const listIocOtps = async (req, res) => {
     const date = String(req.query.date || "").trim();
     const driverId = Number(req.query.driverId) || null;
 
-    const filters = ["(s.agency_id = ? OR dso.agency_id = ? OR du.agency_id = ?)"];
+    const filters = [
+      "(s.agency_id = ? OR dso.agency_id = ? OR du.agency_id = ?)",
+      "NOT (COALESCE(s.is_complaint_replacement, 0) = 1 AND UPPER(COALESCE(cc.issue_type, '')) = 'LEAKAGE')",
+    ];
     const params = [agencyId, agencyId, agencyId];
 
     if (status && status !== "ALL") {
@@ -402,7 +408,7 @@ export const getIocOtpDetails = async (req, res) => {
 
     const [rows] = await connection.query(
       buildOtpSelectSql(
-        "WHERE dso.id = ? AND (s.agency_id = ? OR dso.agency_id = ? OR du.agency_id = ?)"
+        "WHERE dso.id = ? AND (s.agency_id = ? OR dso.agency_id = ? OR du.agency_id = ?) AND NOT (COALESCE(s.is_complaint_replacement, 0) = 1 AND UPPER(COALESCE(cc.issue_type, '')) = 'LEAKAGE')"
       ),
       [otpId, agencyId, agencyId, agencyId]
     );
@@ -453,10 +459,12 @@ export const markIocOtpSent = async (req, res) => {
     const [result] = await connection.query(
       `UPDATE driver_sale_otps dso 
        INNER JOIN sales s ON s.id = dso.sale_id 
+       LEFT JOIN customer_complaints cc ON cc.id = s.complaint_id
        LEFT JOIN drivers d ON d.id = s.driver_id
        LEFT JOIN users du ON du.id = d.user_id
        SET dso.status = 'SENT', dso.agency_id = ?
-       WHERE dso.id = ? AND dso.status = 'PENDING' AND (s.agency_id = ? OR dso.agency_id = ? OR du.agency_id = ?)`,
+       WHERE dso.id = ? AND dso.status = 'PENDING' AND (s.agency_id = ? OR dso.agency_id = ? OR du.agency_id = ?)
+         AND NOT (COALESCE(s.is_complaint_replacement, 0) = 1 AND UPPER(COALESCE(cc.issue_type, '')) = 'LEAKAGE')`,
       [agencyId, otpId, agencyId, agencyId, agencyId]
     );
 
@@ -535,7 +543,9 @@ export const addIocOtp = async (req, res) => {
     }
 
     const [saleRows] = await connection.query(
-      `SELECT s.id FROM sales s
+      `SELECT s.id, s.is_complaint_replacement, cc.issue_type
+       FROM sales s
+       LEFT JOIN customer_complaints cc ON cc.id = s.complaint_id
        LEFT JOIN drivers d ON d.id = s.driver_id
        LEFT JOIN users du ON du.id = d.user_id
        WHERE s.id = ? AND (s.agency_id = ? OR du.agency_id = ?) LIMIT 1`,
@@ -544,6 +554,16 @@ export const addIocOtp = async (req, res) => {
 
     if (!saleRows.length) {
       return res.status(404).json({ success: false, message: "Sale not found" });
+    }
+
+    if (
+      Number(saleRows[0].is_complaint_replacement || 0) === 1 &&
+      String(saleRows[0].issue_type || "").toUpperCase() === "LEAKAGE"
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Leakage complaint replacements do not use DAC / IOC OTP",
+      });
     }
 
     const [result] = await connection.query(

@@ -393,11 +393,13 @@ export const createCustomerTransfer = async (req, res) => {
       );
 
       const [[emptyStockRow]] = await connection.query(
-        `SELECT id FROM stock WHERE product_id = ? AND agency_id = ?
+        `SELECT id, stock_area_id FROM stock WHERE product_id = ? AND agency_id = ?
          ORDER BY (stock_area_id = ?) DESC, id ASC LIMIT 1 FOR UPDATE`,
         [parsedEmptyProductId, agencyId, stockAreaId]
       );
+      let targetEmptyAreaId = stockAreaId;
       if (emptyStockRow) {
+        targetEmptyAreaId = emptyStockRow.stock_area_id || stockAreaId;
         await connection.query(
           `UPDATE stock SET system_empty_quantity = COALESCE(system_empty_quantity, 0) + ?, updated_at = NOW() WHERE id = ?`,
           [parsedEmptyQty, emptyStockRow.id]
@@ -410,7 +412,7 @@ export const createCustomerTransfer = async (req, res) => {
         );
       }
       try {
-        await syncTodaySnapshotWithLiveStock(connection, agencyId, parsedEmptyProductId, stockAreaId);
+        await syncTodaySnapshotWithLiveStock(connection, agencyId, parsedEmptyProductId, targetEmptyAreaId);
       } catch (snapErr) {
         console.warn("transfer empty snapshot sync warning:", snapErr.message);
       }

@@ -9,7 +9,7 @@ const ALLOWED_ISSUE_TYPES = [
   "OTHER",
 ];
 
-const ALLOWED_COMPLAINT_STATUSES = ["OPEN", "IN_PROGRESS", "RESOLVED"];
+const ALLOWED_COMPLAINT_STATUSES = ["OPEN", "IN_PROGRESS", "RESOLVED", "REJECTED"];
 
 // Maps UI-facing values to valid DB enum values
 const ISSUE_TYPE_ALIASES = {

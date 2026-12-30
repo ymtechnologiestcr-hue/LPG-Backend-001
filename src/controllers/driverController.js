@@ -961,7 +961,8 @@ export const getDriverDeliveriesApp = async (req, res) => {
     );
     const inHandOriginal = Math.max(ihAllocated, 0);
 
-    // empties: collected from customers in date range
+    // Req 10: empties are cumulative up to endDate (carry forward unreturned empties across days,
+    // matching how allocated stock carries forward above).
     const [emptiesCollectedRows] = await db.execute(
       `
       SELECT COALESCE(SUM(si.empty_cylinder_qty), 0) AS collected
@@ -970,9 +971,9 @@ export const getDriverDeliveriesApp = async (req, res) => {
       WHERE s.driver_id = ?
         AND s.status = 'DELIVERED'
         AND si.empty_cylinder_status IN ('DELIVERED', 'PARTIAL_DELIVERED')
-        AND DATE(COALESCE(s.delivered_at, s.created_at)) BETWEEN ? AND ?
+        AND DATE(COALESCE(s.delivered_at, s.created_at)) <= ?
       `,
-      [numericDriverId, startDate, endDate],
+      [numericDriverId, endDate],
     );
 
     // Returned empties count only APPROVED explicit empty return requests, so the
@@ -989,9 +990,9 @@ export const getDriverDeliveriesApp = async (req, res) => {
         AND st.type = 'EMPTY_RETURN'
         AND COALESCE(st.isApproved, 0) = 1
         AND linked_sale.id IS NULL
-        AND DATE(st.created_at) BETWEEN ? AND ?
+        AND DATE(st.created_at) <= ?
       `,
-      [numericDriverId, startDate, endDate],
+      [numericDriverId, endDate],
     );
 
     const emptiesOriginal = Number(emptiesCollectedRows[0]?.collected || 0);
@@ -2018,6 +2019,23 @@ export const createDriverSale = async (req, res) => {
       }
     }
 
+    // Req 11: Check linked complaint issue_type before inserting sale/OTP/items so
+    // LEAKAGE zero-value replacements skip DAC/IOC OTP and queue a defective return for GM.
+    let linkedComplaintRow = null;
+    if (linkedComplaintId) {
+      const [cmpRows] = await connection.execute(
+        `SELECT id, issue_type, customer_id, status FROM customer_complaints WHERE id = ? AND agency_id = ? LIMIT 1`,
+        [linkedComplaintId, agencyId],
+      );
+      linkedComplaintRow = cmpRows[0] || null;
+    }
+    const isLeakageComplaintReplacement = Boolean(
+      isZeroValueReplacement &&
+      String(linkedComplaintRow?.issue_type || "").toUpperCase() === "LEAKAGE",
+    );
+    const effectiveEmptyCylinderQty = isLeakageComplaintReplacement ? 0 : numericEmptyCylinderQty;
+    const effectiveDefectiveQty = isLeakageComplaintReplacement ? numericQuantity : numericDefectiveQty;
+
     const unitPrice = Number(selectedProduct.price || 0);
     const effectiveUnitPrice = isZeroValueReplacement ? 0 : unitPrice;
     const effectiveTransportationCharge = isZeroValueReplacement ? 0 : transportationCharge;
@@ -2087,30 +2105,34 @@ export const createDriverSale = async (req, res) => {
     // Diagnostic: makes it visible in server logs whether the client actually
     // sent the OTP for this sale (the IOC OTP row is only created when it did).
     console.log(
-      `createDriverSale: saleId=${saleId} agencyId=${agencyId} otpReceived=${normalizedOtp ? "yes" : "no"} otpLength=${normalizedOtp.length}`,
+      `createDriverSale: saleId=${saleId} agencyId=${agencyId} otpReceived=${normalizedOtp ? "yes" : "no"} otpLength=${normalizedOtp.length} isLeakageReplacement=${isLeakageComplaintReplacement}`,
     );
 
-    await connection.execute(
-      `
-      INSERT INTO driver_sale_otps
-      (
-        agency_id,
-        sale_id,
-        otp,
-        status
-      )
-      VALUES (?, ?, ?, 'PENDING')
-      `,
-      [agencyId, saleId, normalizedOtp],
-    );
+    // Req 11: Do NOT insert a DAC / IOC OTP record for LEAKAGE complaint replacements
+    if (!isLeakageComplaintReplacement) {
+      await connection.execute(
+        `
+        INSERT INTO driver_sale_otps
+        (
+          agency_id,
+          sale_id,
+          otp,
+          status
+        )
+        VALUES (?, ?, ?, 'PENDING')
+        `,
+        [agencyId, saleId, normalizedOtp],
+      );
+    }
 
-    const finalEmptyCylinderStatus =
-      empty_cylinder_status ||
-      (numericEmptyCylinderQty <= 0
-        ? "PENDING"
-        : numericEmptyCylinderQty >= numericQuantity
-          ? "DELIVERED"
-          : "PARTIAL_DELIVERED");
+    const finalEmptyCylinderStatus = isLeakageComplaintReplacement
+      ? "PENDING"
+      : empty_cylinder_status ||
+        (effectiveEmptyCylinderQty <= 0
+          ? "PENDING"
+          : effectiveEmptyCylinderQty >= numericQuantity
+            ? "DELIVERED"
+            : "PARTIAL_DELIVERED");
 
     const finalBatchNo =
       batch_no || (allocation_sale_id ? getBatchNo(allocation_sale_id) : null);
@@ -2142,14 +2164,59 @@ export const createDriverSale = async (req, res) => {
         numericQuantity,
         effectiveUnitPrice,
         numericDeliveredQty,
-        numericEmptyCylinderQty,
+        effectiveEmptyCylinderQty,
         finalEmptyCylinderStatus,
-        numericDefectiveQty,
+        effectiveDefectiveQty,
         finalBatchNo,
         allocation_sale_id ? Number(allocation_sale_id) : null,
         allocation_sales_item_id ? Number(allocation_sales_item_id) : null,
       ],
     );
+
+    // Req 11: For LEAKAGE complaint replacements, automatically send a pending defective
+    // return to Godown Manager. Keep allocation_sales_item_id NULL so driver in-hand is
+    // NOT double-deducted (sales_items.delivered_qty already deducts from the batch).
+    if (isLeakageComplaintReplacement) {
+      const [[areaRow]] = await connection.execute(
+        `SELECT id FROM stock_areas WHERE agency_id = ? ORDER BY id ASC LIMIT 1`,
+        [agencyId],
+      );
+      await connection.execute(
+        `
+        INSERT INTO stock_transactions
+        (
+          agency_id,
+          product_id,
+          stock_area_id,
+          type,
+          quantity,
+          isApproved,
+          reference_id,
+          created_by,
+          driver_id,
+          stock_from,
+          is_defective,
+          allocation_sale_id,
+          allocation_sales_item_id,
+          customer_id,
+          complaint_id,
+          created_at
+        )
+        VALUES (?, ?, ?, 'PURCHASE_RETURN', ?, 0, ?, ?, ?, 'driver', 1, NULL, NULL, ?, ?, NOW())
+        `,
+        [
+          agencyId,
+          numericProductId,
+          areaRow?.id || null,
+          numericQuantity,
+          saleId,
+          driverUserId,
+          numericDriverId,
+          customerId || linkedComplaintRow?.customer_id || null,
+          linkedComplaintId,
+        ],
+      );
+    }
 
     // Empty return requests are created only from the explicit
     // "Return Empties to Godown" action.
@@ -3410,6 +3477,25 @@ export const returnInHandToGodown = async (req, res) => {
   }
 };
 
+// Use the database calendar day. Two mysql2 DATE values for the same day
+// can be distinct Date objects, and the server may run in a different timezone.
+const groupHistoryRows = (rows) => {
+  const byDate = new Map();
+  for (const row of rows) {
+    const key = row.history_date.valueOf();
+    if (!byDate.has(key)) byDate.set(key, []);
+    byDate.get(key).push(row);
+  }
+  return byDate;
+};
+
+const getHistoryPageRows = async (sql, driverId, dates) => {
+  if (!dates.length) return new Map();
+  // mysql2 query expands the date array into the IN (?) list.
+  const [rows] = await db.query(sql, [driverId, dates]);
+  return groupHistoryRows(rows);
+};
+
 export const getDriverCollectionHistory = async (req, res) => {
   try {
     const { driverId } = req.params;
@@ -3488,143 +3574,155 @@ export const getDriverCollectionHistory = async (req, res) => {
     const totalDates = Number(countRows[0]?.totalDates || 0);
     const totalPages = Math.ceil(totalDates / safeLimit);
 
-    const items = [];
+    const dates = dateRows.map(row => row.collection_date);
+    const summaries = await getHistoryPageRows(
+      `
+      SELECT
+        DATE(sh.created_at) AS history_date,
+        COALESCE(SUM(CASE WHEN (s.transportation_cash = 1 OR s.payment_method = 'CASH' OR (s.payment_method IS NULL AND sh.method = 'CASH')) THEN sh.amount ELSE 0 END), 0) AS cash_amount,
+        COALESCE(SUM(CASE WHEN COALESCE(s.transportation_cash, 0) = 0 AND (s.payment_method IN ('UPI', 'ONLINE') OR sh.method IN ('UPI', 'ONLINE')) THEN sh.amount ELSE 0 END), 0) AS upi_amount
+      FROM settlement_history sh
+      LEFT JOIN sales s ON s.id = sh.sale_id
+      WHERE sh.driver_id = ?
+        AND sh.status IN ('SETTLED', 'PENDING', 'ASSIGNED')
+        AND DATE(sh.created_at) IN (?)
+      GROUP BY DATE(sh.created_at)
+      `,
+      numericDriverId,
+      dates,
+    );
 
-    for (const dateRow of dateRows) {
-      const collectionDate = dateRow.collection_date;
+    const settlements = await getHistoryPageRows(
+      `
+      SELECT settlement_date AS history_date, status
+      FROM settlements
+      WHERE driver_id = ?
+        AND settlement_date IN (?)
+      `,
+      numericDriverId,
+      dates,
+    );
 
-      const [summaryRows] = await db.execute(
-        `
-        SELECT
-          COALESCE(SUM(CASE WHEN (s.transportation_cash = 1 OR s.payment_method = 'CASH' OR (s.payment_method IS NULL AND sh.method = 'CASH')) THEN sh.amount ELSE 0 END), 0) AS cash_amount,
-          COALESCE(SUM(CASE WHEN COALESCE(s.transportation_cash, 0) = 0 AND (s.payment_method IN ('UPI', 'ONLINE') OR sh.method IN ('UPI', 'ONLINE')) THEN sh.amount ELSE 0 END), 0) AS upi_amount
-        FROM settlement_history sh
-        LEFT JOIN sales s ON s.id = sh.sale_id
-        WHERE sh.driver_id = ?
-          AND sh.status IN ('SETTLED', 'PENDING', 'ASSIGNED')
-          AND DATE(sh.created_at) = ?
-        `,
-        [numericDriverId, collectionDate],
-      );
+    const transactions = await getHistoryPageRows(
+      `
+      SELECT
+        DATE(sh.created_at) AS history_date,
+        sh.id,
+        sh.sale_id,
+        sh.amount,
+        COALESCE(s.transportation_cash, 0) AS transport_only,
+        CASE
+          WHEN s.transportation_cash = 1 THEN 'CASH'
+          WHEN s.payment_method IN ('UPI', 'ONLINE') THEN s.payment_method
+          WHEN sh.method IN ('UPI', 'ONLINE', 'CARD') THEN sh.method
+          ELSE 'CASH'
+        END AS payment_mode,
+        sh.status AS settlement_history_status,
+        sh.created_at,
+        u.name AS customer_name,
+        COALESCE(u.phone, '') AS customer_phone,
+        COALESCE(u.consumer_number, '') AS consumer_number,
+        COALESCE(SUM(CASE WHEN p.type = 'DOMESTIC' THEN si.quantity ELSE 0 END), 0) AS dom_qty,
+        COALESCE(SUM(CASE WHEN p.type = 'COMMERCIAL' THEN si.quantity ELSE 0 END), 0) AS com_qty,
+        COALESCE(SUM(CASE WHEN p.type != 'DOMESTIC' AND p.type != 'COMMERCIAL' THEN si.quantity ELSE 0 END), 0) AS items_qty
+      FROM settlement_history sh
+      LEFT JOIN sales s ON s.id = sh.sale_id
+      LEFT JOIN users u ON u.id = s.customer_id
+      LEFT JOIN sales_items si ON s.id = si.sale_id
+      LEFT JOIN products p ON si.product_id = p.id
+      WHERE sh.driver_id = ?
+        AND sh.status IN ('SETTLED', 'PENDING', 'ASSIGNED')
+        AND DATE(sh.created_at) IN (?)
+      GROUP BY sh.id, sh.sale_id, sh.amount, sh.method, s.payment_method, s.transportation_cash, sh.status, sh.created_at, u.name, u.phone, u.consumer_number
+      ORDER BY sh.created_at DESC, sh.id DESC
+      `,
+      numericDriverId,
+      dates,
+    );
 
-      const [settlementRows] = await db.execute(
-        `
-        SELECT status
-        FROM settlements
-        WHERE driver_id = ?
-          AND settlement_date = ?
-        LIMIT 1
-        `,
-        [numericDriverId, collectionDate],
-      );
+    // Split transport has a cash settlement. Show the online cylinder payment separately.
+    const onlineSales = await getHistoryPageRows(
+      `
+      SELECT
+        DATE(COALESCE(s.delivered_at, s.created_at)) AS history_date,
+        s.id AS sale_id,
+        IF(s.payment_method = 'ONLINE', ${iocAmountSql}, s.total_amount) AS amount,
+        s.payment_method AS payment_mode,
+        COALESCE(s.credit_status, 'PENDING') AS settlement_history_status,
+        COALESCE(s.delivered_at, s.created_at) AS created_at,
+        u.name AS customer_name,
+        COALESCE(u.phone, '') AS customer_phone,
+        COALESCE(u.consumer_number, '') AS consumer_number,
+        COALESCE(SUM(CASE WHEN p.type = 'DOMESTIC' THEN si.quantity ELSE 0 END), 0) AS dom_qty,
+        COALESCE(SUM(CASE WHEN p.type = 'COMMERCIAL' THEN si.quantity ELSE 0 END), 0) AS com_qty,
+        COALESCE(SUM(CASE WHEN p.type != 'DOMESTIC' AND p.type != 'COMMERCIAL' THEN si.quantity ELSE 0 END), 0) AS items_qty
+      FROM sales s
+      LEFT JOIN users u ON u.id = s.customer_id
+      LEFT JOIN sales_items si ON si.sale_id = s.id
+      LEFT JOIN products p ON p.id = si.product_id
+      WHERE s.driver_id = ?
+        AND s.status = 'DELIVERED'
+        AND s.payment_method IN ('ONLINE', 'CREDIT')
+        AND DATE(COALESCE(s.delivered_at, s.created_at)) IN (?)
+        AND (s.transportation_cash = 1 OR NOT EXISTS (SELECT 1 FROM settlement_history sh3 WHERE sh3.sale_id = s.id))
+      GROUP BY s.id, s.total_amount, s.payment_method, s.credit_status, s.delivered_at, s.created_at, u.name, u.phone, u.consumer_number
+      ORDER BY COALESCE(s.delivered_at, s.created_at) DESC, s.id DESC
+      `,
+      numericDriverId,
+      dates,
+    );
 
-      const cashierStatus = settlementRows[0]?.status || "PENDING";
-
-      const [transactionRows] = await db.execute(
-        `
-        SELECT
-          sh.id,
-          sh.sale_id,
-          sh.amount,
-          COALESCE(s.transportation_cash, 0) AS transport_only,
-          CASE 
-            WHEN s.transportation_cash = 1 THEN 'CASH'
-            WHEN s.payment_method IN ('UPI', 'ONLINE') THEN s.payment_method
-            WHEN sh.method IN ('UPI', 'ONLINE', 'CARD') THEN sh.method
-            ELSE 'CASH'
-          END AS payment_mode,
-          sh.status AS settlement_history_status,
-          sh.created_at,
-          u.name AS customer_name,
-          COALESCE(u.phone, '') AS customer_phone,
-          COALESCE(u.consumer_number, '') AS consumer_number,
-          COALESCE(SUM(CASE WHEN p.type = 'DOMESTIC' THEN si.quantity ELSE 0 END), 0) AS dom_qty,
-          COALESCE(SUM(CASE WHEN p.type = 'COMMERCIAL' THEN si.quantity ELSE 0 END), 0) AS com_qty,
-          COALESCE(SUM(CASE WHEN p.type != 'DOMESTIC' AND p.type != 'COMMERCIAL' THEN si.quantity ELSE 0 END), 0) AS items_qty
-        FROM settlement_history sh
-        LEFT JOIN sales s ON s.id = sh.sale_id
-        LEFT JOIN users u ON u.id = s.customer_id
-        LEFT JOIN sales_items si ON s.id = si.sale_id
-        LEFT JOIN products p ON si.product_id = p.id
-        WHERE sh.driver_id = ?
-          AND sh.status IN ('SETTLED', 'PENDING', 'ASSIGNED')
-          AND DATE(sh.created_at) = ?
-        GROUP BY sh.id, sh.sale_id, sh.amount, sh.method, s.payment_method, s.transportation_cash, sh.status, sh.created_at, u.name, u.phone, u.consumer_number
-        ORDER BY sh.created_at DESC, sh.id DESC
-        `,
-        [numericDriverId, collectionDate],
-      );
-
-      // Split transport has a cash settlement. Show the online cylinder payment separately.
-      const [onlineSaleRows] = await db.execute(
-        `
-        SELECT
-          s.id AS sale_id,
-          IF(s.payment_method = 'ONLINE', ${iocAmountSql}, s.total_amount) AS amount,
-          s.payment_method AS payment_mode,
-          COALESCE(s.credit_status, 'PENDING') AS settlement_history_status,
-          COALESCE(s.delivered_at, s.created_at) AS created_at,
-          u.name AS customer_name,
-          COALESCE(u.phone, '') AS customer_phone,
-          COALESCE(u.consumer_number, '') AS consumer_number,
-          COALESCE(SUM(CASE WHEN p.type = 'DOMESTIC' THEN si.quantity ELSE 0 END), 0) AS dom_qty,
-          COALESCE(SUM(CASE WHEN p.type = 'COMMERCIAL' THEN si.quantity ELSE 0 END), 0) AS com_qty,
-          COALESCE(SUM(CASE WHEN p.type != 'DOMESTIC' AND p.type != 'COMMERCIAL' THEN si.quantity ELSE 0 END), 0) AS items_qty
-        FROM sales s
-        LEFT JOIN users u ON u.id = s.customer_id
-        LEFT JOIN sales_items si ON si.sale_id = s.id
-        LEFT JOIN products p ON p.id = si.product_id
-        WHERE s.driver_id = ?
-          AND s.status = 'DELIVERED'
-          AND s.payment_method IN ('ONLINE', 'CREDIT')
-          AND DATE(COALESCE(s.delivered_at, s.created_at)) = ?
-          AND (s.transportation_cash = 1 OR NOT EXISTS (SELECT 1 FROM settlement_history sh3 WHERE sh3.sale_id = s.id))
-        GROUP BY s.id, s.total_amount, s.payment_method, s.credit_status, s.delivered_at, s.created_at, u.name, u.phone, u.consumer_number
-        ORDER BY COALESCE(s.delivered_at, s.created_at) DESC, s.id DESC
-        `,
-        [numericDriverId, collectionDate],
-      );
-
-      // Merge settlement_history transactions with online-only sales
-      const allTransactionRows = [...transactionRows, ...onlineSaleRows];
-
-      // Query sales_items for each sale to obtain item name, quantity, rate, total amount
-      const saleIds = Array.from(new Set(allTransactionRows.map((r) => r.sale_id).filter(Boolean)));
-      const saleItemsMap = {};
-      if (saleIds.length > 0) {
-        try {
-          const placeholders = saleIds.map(() => "?").join(",");
-          const [saleItemRows] = await db.query(
-            `
-            SELECT
-              si.sale_id,
-              si.product_id,
-              COALESCE(p.name, 'LPG Cylinder') AS product_name,
-              COALESCE(p.type, 'DOMESTIC') AS product_type,
-              si.quantity,
-              COALESCE(si.price, p.price, 0) AS rate,
-              (si.quantity * COALESCE(si.price, p.price, 0)) AS item_total
-            FROM sales_items si
-            LEFT JOIN products p ON p.id = si.product_id
-            WHERE si.sale_id IN (${placeholders})
-            `,
-            saleIds,
-          );
-          for (const item of saleItemRows) {
-            if (!saleItemsMap[item.sale_id]) saleItemsMap[item.sale_id] = [];
-            saleItemsMap[item.sale_id].push({
-              productId: item.product_id,
-              productName: item.product_name,
-              productType: item.product_type,
-              quantity: Number(item.quantity || 0),
-              rate: Number(item.rate || 0),
-              totalAmount: Number(item.item_total || 0),
-            });
-          }
-        } catch (itemErr) {
-          console.warn("Could not fetch sales_items for collection breakdown:", itemErr);
+    const saleIds = new Set();
+    for (const groups of [transactions, onlineSales]) {
+      for (const rows of groups.values()) {
+        for (const row of rows) {
+          if (row.sale_id) saleIds.add(row.sale_id);
         }
       }
+    }
+    const saleItemsMap = {};
+    if (saleIds.size > 0) {
+      try {
+        const [saleItemRows] = await db.query(
+          `
+          SELECT
+            si.sale_id,
+            si.product_id,
+            COALESCE(p.name, 'LPG Cylinder') AS product_name,
+            COALESCE(p.type, 'DOMESTIC') AS product_type,
+            si.quantity,
+            COALESCE(si.price, p.price, 0) AS rate,
+            (si.quantity * COALESCE(si.price, p.price, 0)) AS item_total
+          FROM sales_items si
+          LEFT JOIN products p ON p.id = si.product_id
+          WHERE si.sale_id IN (?)
+          `,
+          [Array.from(saleIds)],
+        );
+        for (const item of saleItemRows) {
+          if (!saleItemsMap[item.sale_id]) saleItemsMap[item.sale_id] = [];
+          saleItemsMap[item.sale_id].push({
+            productId: item.product_id,
+            productName: item.product_name,
+            productType: item.product_type,
+            quantity: Number(item.quantity || 0),
+            rate: Number(item.rate || 0),
+            totalAmount: Number(item.item_total || 0),
+          });
+        }
+      } catch (itemErr) {
+        console.warn("Could not fetch sales_items for collection breakdown:", itemErr);
+      }
+    }
+
+    const items = [];
+    for (const collectionDate of dates) {
+      const key = collectionDate.valueOf();
+      const summary = summaries.get(key)?.[0];
+      const cashierStatus = settlements.get(key)?.[0]?.status || "PENDING";
+      const transactionRows = transactions.get(key) || [];
+      const onlineSaleRows = onlineSales.get(key) || [];
+      const allTransactionRows = [...transactionRows, ...onlineSaleRows];
 
       // Aggregate consolidated item-wise breakdown for this collection
       const itemMap = new Map();
@@ -3702,13 +3800,13 @@ export const getDriverCollectionHistory = async (req, res) => {
       );
       const onlineTransactions = mappedTransactions.filter((t) => t.isOnline);
 
-      const cashAmount = Number(summaryRows[0]?.cash_amount || 0);
+      const cashAmount = Number(summary?.cash_amount || 0);
       // Include ONLINE-only sales separately from CREDIT sales
       const onlineSalesOnlyAmount = onlineSaleRows
         .filter((r) => String(r.payment_mode || "").toUpperCase() === "ONLINE")
         .reduce((sum, r) => sum + Number(r.amount || 0), 0);
       const creditAmount = creditTransactions.reduce((sum, r) => sum + Number(r.amount || 0), 0);
-      const upiAmount = Number(summaryRows[0]?.upi_amount || 0) + onlineSalesOnlyAmount;
+      const upiAmount = Number(summary?.upi_amount || 0) + onlineSalesOnlyAmount;
 
       const displayStatus =
         cashierStatus === "SETTLED" ? "APPROVED" : "PENDING_APPROVAL";
@@ -3834,7 +3932,41 @@ export const getDriverEmptyCylindersToday = async (req, res) => {
       [numericDriverId, startDate, endDate],
     );
 
-    const collected = collectedRows.reduce(
+    // Req 10: Cumulative carry-forward empty balance up to endDate (matches returnable-products)
+    const [priorCollectedRows] = await db.execute(
+      `
+      SELECT COALESCE(SUM(si.empty_cylinder_qty), 0) AS collected
+      FROM sales s
+      INNER JOIN sales_items si ON si.sale_id = s.id
+      WHERE s.driver_id = ?
+        AND s.status = 'DELIVERED'
+        AND si.empty_cylinder_status IN ('DELIVERED', 'PARTIAL_DELIVERED')
+        AND COALESCE(si.empty_cylinder_qty, 0) > 0
+        AND DATE(COALESCE(s.delivered_at, s.created_at)) < ?
+      `,
+      [numericDriverId, startDate],
+    );
+    const [priorReturnedRows] = await db.execute(
+      `
+      SELECT COALESCE(SUM(st.quantity), 0) AS returned
+      FROM stock_transactions st
+      LEFT JOIN sales linked_sale
+        ON linked_sale.id = st.reference_id
+       AND linked_sale.driver_id = st.driver_id
+      WHERE st.driver_id = ?
+        AND st.stock_from = 'driver'
+        AND st.type IN ('EMPTY_RETURN')
+        AND COALESCE(st.isApproved, 0) = 1
+        AND linked_sale.id IS NULL
+        AND DATE(st.created_at) < ?
+      `,
+      [numericDriverId, startDate],
+    );
+    const priorCollected = Number(priorCollectedRows[0]?.collected || 0);
+    const priorReturned = Number(priorReturnedRows[0]?.returned || 0);
+    const carriedForward = Math.max(priorCollected - priorReturned, 0);
+
+    const periodCollected = collectedRows.reduce(
       (sum, row) => sum + Number(row.quantity || 0),
       0,
     );
@@ -3842,11 +3974,13 @@ export const getDriverEmptyCylindersToday = async (req, res) => {
     // Count as "returned" only once the godown manager has approved the return
     // (matches what physically enters godown stock). Pending requests still
     // appear in returnRequests below as "awaiting approval".
-    const returned = returnRows.reduce(
+    const periodReturned = returnRows.reduce(
       (sum, row) =>
         Number(row.isApproved) === 1 ? sum + Number(row.quantity || 0) : sum,
       0,
     );
+    const collected = priorCollected + periodCollected;
+    const returned = priorReturned + periodReturned;
 
     return res.status(200).json({
       success: true,
@@ -3856,6 +3990,9 @@ export const getDriverEmptyCylindersToday = async (req, res) => {
           collected,
           returned,
           inHand: Math.max(collected - returned, 0),
+          todayCollected: periodCollected,
+          todayReturned: periodReturned,
+          carriedForward,
         },
         collectedFrom: collectedRows.map((row) => ({
           id: Number(row.id),
@@ -3900,100 +4037,102 @@ export const getDriverEmptyCylindersHistory = async (req, res) => {
       });
     }
 
-    const [dateRows] = await db.execute(
+    // Req 10: Seed running balance before startDate so history shows cumulated in-hand per day
+    const [histPriorCol] = await db.execute(
       `
-      SELECT history_date
-      FROM (
-        SELECT DATE(COALESCE(s.delivered_at, s.created_at)) AS history_date
-        FROM sales s
-        INNER JOIN sales_items si ON si.sale_id = s.id
-        WHERE s.driver_id = ?
-          AND s.status = 'DELIVERED'
-          AND si.empty_cylinder_status IN ('DELIVERED', 'PARTIAL_DELIVERED')
-          AND COALESCE(si.empty_cylinder_qty, 0) > 0
-          AND DATE(COALESCE(s.delivered_at, s.created_at)) BETWEEN ? AND ?
-
-        UNION
-
-        SELECT DATE(st.created_at) AS history_date
-        FROM stock_transactions st
-        LEFT JOIN sales linked_sale
-          ON linked_sale.id = st.reference_id
-         AND linked_sale.driver_id = st.driver_id
-        WHERE st.driver_id = ?
-          AND st.stock_from = 'driver'
-          AND st.is_defective = 0
-          AND COALESCE(st.isApproved, 0) IN (0, 1)
-          AND st.type IN ('EMPTY_RETURN')
-          AND linked_sale.id IS NULL
-          AND DATE(st.created_at) BETWEEN ? AND ?
-      ) x
-      GROUP BY history_date
-      ORDER BY history_date DESC
+      SELECT COALESCE(SUM(si.empty_cylinder_qty), 0) AS collected
+      FROM sales s
+      INNER JOIN sales_items si ON si.sale_id = s.id
+      WHERE s.driver_id = ?
+        AND s.status = 'DELIVERED'
+        AND si.empty_cylinder_status IN ('DELIVERED', 'PARTIAL_DELIVERED')
+        AND COALESCE(si.empty_cylinder_qty, 0) > 0
+        AND DATE(COALESCE(s.delivered_at, s.created_at)) < ?
       `,
-      [
-        numericDriverId,
-        startDate,
-        endDate,
-        numericDriverId,
-        startDate,
-        endDate,
-      ],
+      [numericDriverId, startDate],
+    );
+    const [histPriorRet] = await db.execute(
+      `
+      SELECT COALESCE(SUM(st.quantity), 0) AS returned
+      FROM stock_transactions st
+      LEFT JOIN sales linked_sale
+        ON linked_sale.id = st.reference_id
+       AND linked_sale.driver_id = st.driver_id
+      WHERE st.driver_id = ?
+        AND st.stock_from = 'driver'
+        AND st.is_defective = 0
+        AND COALESCE(st.isApproved, 0) = 1
+        AND st.type IN ('EMPTY_RETURN')
+        AND linked_sale.id IS NULL
+        AND DATE(st.created_at) < ?
+      `,
+      [numericDriverId, startDate],
+    );
+    let runningInHand = Math.max(
+      Number(histPriorCol[0]?.collected || 0) - Number(histPriorRet[0]?.returned || 0),
+      0,
     );
 
-    const items = [];
+    const [collectionRows] = await db.execute(
+      `
+      SELECT
+        DATE_FORMAT(COALESCE(s.delivered_at, s.created_at), '%Y-%m-%d') AS history_date,
+        si.id,
+        s.id AS sale_id,
+        u.name AS customer_name,
+        p.type AS product_type,
+        COALESCE(si.empty_cylinder_qty, 0) AS quantity,
+        COALESCE(s.delivered_at, s.created_at) AS created_at
+      FROM sales s
+      INNER JOIN sales_items si ON si.sale_id = s.id
+      LEFT JOIN users u ON u.id = s.customer_id
+      LEFT JOIN products p ON p.id = si.product_id
+      WHERE s.driver_id = ?
+        AND s.status = 'DELIVERED'
+        AND si.empty_cylinder_status IN ('DELIVERED', 'PARTIAL_DELIVERED')
+        AND COALESCE(si.empty_cylinder_qty, 0) > 0
+        AND DATE(COALESCE(s.delivered_at, s.created_at)) BETWEEN ? AND ?
+      ORDER BY COALESCE(s.delivered_at, s.created_at) ASC, si.id ASC
+      `,
+      [numericDriverId, startDate, endDate],
+    );
 
-    for (const dateRow of dateRows) {
-      const historyDate = dateRow.history_date;
+    const [returnRows] = await db.execute(
+      `
+      SELECT
+        DATE_FORMAT(st.created_at, '%Y-%m-%d') AS history_date,
+        st.id,
+        st.product_id,
+        st.quantity,
+        st.created_at,
+        st.isApproved,
+        p.name AS product_name
+      FROM stock_transactions st
+      LEFT JOIN products p ON p.id = st.product_id
+      LEFT JOIN sales linked_sale
+        ON linked_sale.id = st.reference_id
+       AND linked_sale.driver_id = st.driver_id
+      WHERE st.driver_id = ?
+        AND st.stock_from = 'driver'
+        AND st.is_defective = 0
+        AND COALESCE(st.isApproved, 0) IN (0, 1)
+        AND st.type IN ('EMPTY_RETURN')
+        AND linked_sale.id IS NULL
+        AND DATE(st.created_at) BETWEEN ? AND ?
+      ORDER BY st.created_at DESC, st.id DESC
+      `,
+      [numericDriverId, startDate, endDate],
+    );
 
-      const [collections] = await db.execute(
-        `
-        SELECT
-          si.id,
-          s.id AS sale_id,
-          u.name AS customer_name,
-          p.type AS product_type,
-          COALESCE(si.empty_cylinder_qty, 0) AS quantity,
-          COALESCE(s.delivered_at, s.created_at) AS created_at
-        FROM sales s
-        INNER JOIN sales_items si ON si.sale_id = s.id
-        LEFT JOIN users u ON u.id = s.customer_id
-        LEFT JOIN products p ON p.id = si.product_id
-        WHERE s.driver_id = ?
-          AND s.status = 'DELIVERED'
-          AND si.empty_cylinder_status IN ('DELIVERED', 'PARTIAL_DELIVERED')
-          AND COALESCE(si.empty_cylinder_qty, 0) > 0
-          AND DATE(COALESCE(s.delivered_at, s.created_at)) = ?
-        ORDER BY COALESCE(s.delivered_at, s.created_at) ASC, si.id ASC
-        `,
-        [numericDriverId, historyDate],
-      );
-
-      const [returns] = await db.execute(
-        `
-        SELECT
-          st.id,
-          st.product_id,
-          st.quantity,
-          st.created_at,
-          st.isApproved,
-          p.name AS product_name
-        FROM stock_transactions st
-        LEFT JOIN products p ON p.id = st.product_id
-        LEFT JOIN sales linked_sale
-          ON linked_sale.id = st.reference_id
-         AND linked_sale.driver_id = st.driver_id
-        WHERE st.driver_id = ?
-          AND st.stock_from = 'driver'
-          AND st.is_defective = 0
-          AND COALESCE(st.isApproved, 0) IN (0, 1)
-          AND st.type IN ('EMPTY_RETURN')
-          AND linked_sale.id IS NULL
-          AND DATE(st.created_at) = ?
-        ORDER BY st.created_at DESC, st.id DESC
-        `,
-        [numericDriverId, historyDate],
-      );
+    const collectionsByDate = groupHistoryRows(collectionRows);
+    const returnsByDate = groupHistoryRows(returnRows);
+    // Include return-only days and roll balances forward before displaying newest first.
+    const days = new Set([...collectionsByDate.keys(), ...returnsByDate.keys()]);
+    const itemsAsc = [];
+    for (const key of [...days].sort((a, b) => a < b ? -1 : a > b ? 1 : 0)) {
+      const collections = collectionsByDate.get(key) || [];
+      const returns = returnsByDate.get(key) || [];
+      const historyDate = (collections[0] || returns[0]).history_date;
 
       const collected = collections.reduce(
         (sum, row) => sum + Number(row.quantity || 0),
@@ -4007,11 +4146,15 @@ export const getDriverEmptyCylindersHistory = async (req, res) => {
         0,
       );
 
-      items.push({
+      const carriedForward = runningInHand;
+      runningInHand = Math.max(carriedForward + collected - returned, 0);
+
+      itemsAsc.push({
         date: historyDate,
+        carriedForward,
         collected,
         returned,
-        inHand: Math.max(collected - returned, 0),
+        inHand: runningInHand,
         collections: collections.map((row) => ({
           id: Number(row.id),
           saleId: Number(row.sale_id),
@@ -4030,6 +4173,8 @@ export const getDriverEmptyCylindersHistory = async (req, res) => {
         })),
       });
     }
+
+    const items = itemsAsc.reverse();
 
     return res.status(200).json({
       success: true,
@@ -4598,55 +4743,56 @@ export const getDriverProfileHistory = async (req, res) => {
     const totalDates = Number(countRows[0]?.totalDates || 0);
     const totalPages = Math.max(Math.ceil(totalDates / safeLimit), 1);
 
+    const dates = dateRows.map(row => row.delivery_date);
+    const deliveries = await getHistoryPageRows(
+      `
+      SELECT
+        DATE(s.created_at) AS history_date,
+        s.id AS sale_id,
+        u.name AS customer_name,
+        COALESCE(a.address, '') AS address,
+
+        COALESCE(MAX(p.type), 'N/A') AS cylinder_type,
+
+        COALESCE(
+          SUM(COALESCE(si.delivered_qty, si.quantity, 0)),
+          0
+        ) AS quantity,
+
+        COALESCE(s.total_amount, 0) AS total_amount,
+
+        COALESCE(s.payment_method, 'N/A') AS payment_mode,
+
+        s.created_at
+      FROM sales s
+      LEFT JOIN users u
+        ON u.id = s.customer_id
+      LEFT JOIN addresses a
+        ON a.id = s.address_id
+      LEFT JOIN sales_items si
+        ON si.sale_id = s.id
+      LEFT JOIN products p
+        ON p.id = si.product_id
+      WHERE s.driver_id = ?
+        AND s.status = 'DELIVERED'
+        AND si.status = 'DELIVERED'
+        AND DATE(s.created_at) IN (?)
+      GROUP BY
+        s.id,
+        u.name,
+        a.address,
+        s.total_amount,
+        s.payment_method,
+        s.created_at
+      ORDER BY s.created_at ASC, s.id ASC
+      `,
+      resolvedDriverId,
+      dates,
+    );
+
     const items = [];
-
-    for (const dateRow of dateRows) {
-      const deliveryDate = dateRow.delivery_date;
-
-      const [dailyRows] = await db.execute(
-        `
-        SELECT
-          s.id AS sale_id,
-          u.name AS customer_name,
-          COALESCE(a.address, '') AS address,
-
-          COALESCE(MAX(p.type), 'N/A') AS cylinder_type,
-
-          COALESCE(
-            SUM(COALESCE(si.delivered_qty, si.quantity, 0)),
-            0
-          ) AS quantity,
-
-          COALESCE(s.total_amount, 0) AS total_amount,
-
-          COALESCE(s.payment_method, 'N/A') AS payment_mode,
-
-          s.created_at
-        FROM sales s
-        LEFT JOIN users u
-          ON u.id = s.customer_id
-        LEFT JOIN addresses a
-          ON a.id = s.address_id
-        LEFT JOIN sales_items si
-          ON si.sale_id = s.id
-        LEFT JOIN products p
-          ON p.id = si.product_id
-        WHERE s.driver_id = ?
-          AND s.status = 'DELIVERED'
-          AND si.status = 'DELIVERED'
-          AND DATE(s.created_at) = ?
-        GROUP BY
-          s.id,
-          u.name,
-          a.address,
-          s.total_amount,
-          s.payment_method,
-          s.created_at
-        ORDER BY s.created_at ASC, s.id ASC
-        `,
-        [resolvedDriverId, deliveryDate],
-      );
-
+    for (const deliveryDate of dates) {
+      const dailyRows = deliveries.get(deliveryDate?.valueOf()) || [];
       const totalAmount = dailyRows.reduce(
         (sum, row) => sum + Number(row.total_amount || 0),
         0,
@@ -6425,6 +6571,9 @@ export const acceptDriverComplaint = async (req, res) => {
     if (complaint.status === "RESOLVED") {
       return res.status(400).json({ success: false, message: "Complaint is already resolved" });
     }
+    if (complaint.status === "REJECTED") {
+      return res.status(400).json({ success: false, message: "Complaint was already rejected. Support must reassign it first." });
+    }
 
     await db.query(
       `UPDATE customer_complaints
@@ -6446,6 +6595,64 @@ export const acceptDriverComplaint = async (req, res) => {
     return res.status(500).json({
       success: false,
       message: "Failed to accept complaint",
+      error: error.message,
+    });
+  }
+};
+
+// Req 13: Delivery boy complaint rejection
+export const rejectDriverComplaint = async (req, res) => {
+  try {
+    const agencyId = Number(req.user?.agency_id || 1);
+    const complaintId = Number(req.params.complaintId);
+    const userId = Number(req.user?.id || 0);
+    const reason = String(req.body?.reason || req.body?.rejection_reason || req.body?.rejectionReason || "").trim() || null;
+
+    if (!complaintId) {
+      return res.status(400).json({ success: false, message: "Valid complaintId is required" });
+    }
+
+    const [[complaint]] = await db.query(
+      `SELECT id, assigned_to, status FROM customer_complaints WHERE id = ? AND agency_id = ? LIMIT 1`,
+      [complaintId, agencyId]
+    );
+    if (!complaint) {
+      return res.status(404).json({ success: false, message: "Complaint not found" });
+    }
+    if (Number(complaint.assigned_to) !== userId) {
+      return res.status(403).json({ success: false, message: "This complaint is not assigned to you" });
+    }
+    if (complaint.status === "RESOLVED") {
+      return res.status(400).json({ success: false, message: "Complaint is already resolved" });
+    }
+    if (complaint.status === "IN_PROGRESS") {
+      return res.status(400).json({ success: false, message: "Cannot reject a complaint already accepted and in progress" });
+    }
+    if (complaint.status === "REJECTED") {
+      return res.status(400).json({ success: false, message: "Complaint is already rejected" });
+    }
+
+    await db.query(
+      `UPDATE customer_complaints
+       SET status = 'REJECTED',
+           rejected_at = NOW(),
+           rejected_by = ?,
+           rejection_reason = ?,
+           updated_at = NOW()
+       WHERE id = ? AND agency_id = ?`,
+      [userId, reason, complaintId, agencyId]
+    );
+
+    return res.status(200).json({
+      success: true,
+      message: "Complaint rejected",
+      data: { id: complaintId, status: "REJECTED", rejectionReason: reason },
+    });
+  } catch (error) {
+    console.error("rejectDriverComplaint error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to reject complaint",
       error: error.message,
     });
   }

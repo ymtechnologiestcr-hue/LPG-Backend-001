@@ -683,7 +683,7 @@ export const getCashierExpensesReport = async (req, res) => {
     const { status } = req.query;
 
     let driverStatusFilter = "";
-    const driverParams = [agencyId, start, end];
+    const driverParams = [agencyId, startDate, endDate];
     if (status && status !== "ALL") {
       driverStatusFilter = " AND e.status = ?";
       driverParams.push(status);
@@ -695,6 +695,7 @@ export const getCashierExpensesReport = async (req, res) => {
       SELECT
         e.id,
         DATE_FORMAT(${toIstSql("e.created_at")}, '%d/%m/%Y') AS date,
+        DATE_FORMAT(${toIstSql("e.approved_at")}, '%d/%m/%Y') AS approved_date,
         CONCAT('EXP-', e.id) AS voucher_number,
         COALESCE(u.name, 'Driver') AS driver_name,
         COALESCE(e.category, 'General') AS expense_head,
@@ -705,9 +706,9 @@ export const getCashierExpensesReport = async (req, res) => {
       FROM expenses e
       LEFT JOIN users u ON u.id = e.created_by
       WHERE e.agency_id = ?
-        AND e.created_at BETWEEN ? AND ?
+        AND DATE(${toIstSql("COALESCE(e.approved_at, e.created_at)")}) BETWEEN ? AND ?
         ${driverStatusFilter}
-      ORDER BY e.created_at DESC
+      ORDER BY ${toIstSql("COALESCE(e.approved_at, e.created_at)")} DESC
       `,
       driverParams
     );
@@ -721,6 +722,7 @@ export const getCashierExpensesReport = async (req, res) => {
       return {
         slNo: idx + 1,
         date: r.date,
+        approvedDate: r.approved_date || null,
         voucherNumber: r.voucher_number,
         driverName: r.driver_name,
         expenseHead: r.expense_head,
@@ -941,9 +943,9 @@ export const getCashierConsolidatedCashReport = async (req, res) => {
       FROM expenses
       WHERE agency_id = ? AND status = 'APPROVED'
         AND (payment_mode = 'CASH' OR payment_mode IS NULL)
-        AND created_at BETWEEN ? AND ?
+        AND DATE(${toIstSql("COALESCE(approved_at, created_at)")}) BETWEEN ? AND ?
       `,
-      [agencyId, start, end]
+      [agencyId, startDate, endDate]
     );
 
     // 2. Approved Office Expenses (CASH)
@@ -971,6 +973,37 @@ export const getCashierConsolidatedCashReport = async (req, res) => {
       [agencyId, start, end]
     );
 
+    // 4. Purchases & Credit Settlements (CASH)
+    const [drvPurCashOut] = await connection.query(
+      `
+      SELECT COALESCE(SUM(invoice_amount), 0) AS total, COUNT(*) AS count
+      FROM purchase_loads
+      WHERE agency_id = ? AND settlement_mode = 'CASH'
+        AND invoice_amount IS NOT NULL
+        AND COALESCE(settled_at, created_at) BETWEEN ? AND ?
+      `,
+      [agencyId, start, end]
+    ).catch(() => [[{ total: 0, count: 0 }]]);
+    const [offPurCashOut] = await connection.query(
+      `
+      SELECT COALESCE(SUM(total_amount), 0) AS total, COUNT(*) AS count
+      FROM office_purchases
+      WHERE agency_id = ? AND settlement_mode = 'CASH'
+        AND COALESCE(purchase_date, DATE(created_at)) BETWEEN ? AND ?
+      `,
+      [agencyId, startDate, endDate]
+    ).catch(() => [[{ total: 0, count: 0 }]]);
+    const [credPurCashOut] = await connection.query(
+      `
+      SELECT COALESCE(SUM(amount), 0) AS total, COUNT(*) AS count
+      FROM purchase_credit_payments
+      WHERE agency_id = ? AND payment_mode = 'CASH'
+        AND source_type IN ('DRIVER', 'OFFICE')
+        AND COALESCE(payment_date, DATE(created_at)) BETWEEN ? AND ?
+      `,
+      [agencyId, startDate, endDate]
+    ).catch(() => [[{ total: 0, count: 0 }]]);
+
     const cashOutBreakdown = {
       driverExpensesCash: Number(driverCashOut[0]?.total || 0),
       driverExpensesCount: Number(driverCashOut[0]?.count || 0),
@@ -978,12 +1011,21 @@ export const getCashierConsolidatedCashReport = async (req, res) => {
       officeExpensesCount: Number(officeCashOut[0]?.count || 0),
       transferRefundsCash: Number(transferCashOut[0]?.total || 0),
       transferRefundsCount: Number(transferCashOut[0]?.count || 0),
+      driverPurchasesCash: Number(drvPurCashOut[0]?.total || 0),
+      driverPurchasesCount: Number(drvPurCashOut[0]?.count || 0),
+      officePurchasesCash: Number(offPurCashOut[0]?.total || 0),
+      officePurchasesCount: Number(offPurCashOut[0]?.count || 0),
+      purchaseCreditCash: Number(credPurCashOut[0]?.total || 0),
+      purchaseCreditCount: Number(credPurCashOut[0]?.count || 0),
     };
 
     const totalCashOut =
       cashOutBreakdown.driverExpensesCash +
       cashOutBreakdown.officeExpensesCash +
-      cashOutBreakdown.transferRefundsCash;
+      cashOutBreakdown.transferRefundsCash +
+      cashOutBreakdown.driverPurchasesCash +
+      cashOutBreakdown.officePurchasesCash +
+      cashOutBreakdown.purchaseCreditCash;
 
     const closingCashBalance = Math.round((openingCashBalance + totalCashIn - totalCashOut) * 100) / 100;
 
@@ -1124,7 +1166,7 @@ export const getCashierClosingCashReport = async (req, res) => {
           FROM expenses
           WHERE agency_id = ? AND status = 'APPROVED'
             AND (payment_mode = 'CASH' OR payment_mode IS NULL)
-            AND created_at BETWEEN ? AND ?
+            AND DATE(${toIstSql("COALESCE(approved_at, created_at)")}) BETWEEN ? AND ?
         ) AS driver_exp,
         (
           SELECT COALESCE(SUM(amount), 0)
@@ -1140,16 +1182,39 @@ export const getCashierClosingCashReport = async (req, res) => {
           WHERE agency_id = ? AND status = 'APPROVED'
             AND (payment_mode = 'CASH' OR payment_mode IS NULL)
             AND updated_at BETWEEN ? AND ?
-        ) AS transfer_payout
+        ) AS transfer_payout,
+        (
+          SELECT COALESCE(SUM(invoice_amount), 0)
+          FROM purchase_loads
+          WHERE agency_id = ? AND settlement_mode = 'CASH'
+            AND invoice_amount IS NOT NULL
+            AND COALESCE(settled_at, created_at) BETWEEN ? AND ?
+        ) AS drv_pur_cash,
+        (
+          SELECT COALESCE(SUM(total_amount), 0)
+          FROM office_purchases
+          WHERE agency_id = ? AND settlement_mode = 'CASH'
+            AND COALESCE(purchase_date, DATE(created_at)) BETWEEN DATE(?) AND DATE(?)
+        ) AS off_pur_cash,
+        (
+          SELECT COALESCE(SUM(amount), 0)
+          FROM purchase_credit_payments
+          WHERE agency_id = ? AND payment_mode = 'CASH'
+            AND source_type IN ('DRIVER', 'OFFICE')
+            AND COALESCE(payment_date, DATE(created_at)) BETWEEN DATE(?) AND DATE(?)
+        ) AS cred_pur_cash
       `,
-      [agencyId, start, end, agencyId, start, end, agencyId, start, end]
+      [agencyId, targetDate, targetDate, agencyId, start, end, agencyId, start, end, agencyId, start, end, agencyId, start, end, agencyId, start, end]
     );
 
     const o = cashOutRes[0] || {};
     const totalCashOut =
       Number(o.driver_exp || 0) +
       Number(o.office_exp || 0) +
-      Number(o.transfer_payout || 0);
+      Number(o.transfer_payout || 0) +
+      Number(o.drv_pur_cash || 0) +
+      Number(o.off_pur_cash || 0) +
+      Number(o.cred_pur_cash || 0);
 
     const systemClosingCash = Math.round((openingCash + totalCashIn - totalCashOut) * 100) / 100;
 
