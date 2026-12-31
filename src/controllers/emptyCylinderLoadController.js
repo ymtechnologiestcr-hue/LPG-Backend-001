@@ -1317,11 +1317,14 @@ export const rejectEmptyCylinderLoad = async (req, res) => {
 
 // ACCEPTED → COMPLETED, inside a transaction the caller already owns. Deducts
 // SYSTEM empty stock upon receiving the IOC Invoice / completing the empty return trip.
+// When `allowAlreadyCompleted` is true (trip-end flows), an already-COMPLETED load
+// succeeds idempotently without double-deducting stock or overwriting completed_at.
 export const completeEmptyLoadInTransaction = async (
   connection,
   loadId,
   invoiceUrl = null,
-  agencyId
+  agencyId,
+  { allowAlreadyCompleted = false } = {}
 ) => {
   const [rows] = await connection.execute(
     `SELECT id, status FROM empty_cylinder_loads WHERE id = ? AND agency_id = ? LIMIT 1 FOR UPDATE`,
@@ -1330,6 +1333,35 @@ export const completeEmptyLoadInTransaction = async (
 
   if (!rows.length) {
     return { ok: false, message: "Empty cylinder load not found" };
+  }
+
+  if (rows[0].status === LOAD_STATUS.COMPLETED && allowAlreadyCompleted) {
+    const resolvedInvoiceUrl = resolvePublicMediaUrl(invoiceUrl);
+    if (resolvedInvoiceUrl) {
+      await connection.execute(
+        `
+        UPDATE empty_cylinder_loads
+        SET invoice_url = COALESCE(?, invoice_url)
+        WHERE id = ?
+        `,
+        [resolvedInvoiceUrl, Number(loadId)]
+      );
+    }
+
+    const [[shortageRow]] = await connection.execute(
+      `
+      SELECT COALESCE(SUM(COALESCE(system_shortage, 0)), 0) AS system_shortage
+      FROM empty_cylinder_load_items
+      WHERE load_id = ?
+      `,
+      [Number(loadId)]
+    );
+
+    return {
+      ok: true,
+      alreadyCompleted: true,
+      systemShortage: Number(shortageRow?.system_shortage || 0),
+    };
   }
 
   if (rows[0].status !== LOAD_STATUS.ACCEPTED) {

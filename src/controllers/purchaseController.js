@@ -2146,7 +2146,8 @@ export const submitPurchaseTrip = async (req, res) => {
         connection,
         linkedLoad,
         resolvedInvoiceUrl,
-        req.user.agency_id
+        req.user.agency_id,
+        { allowAlreadyCompleted: true }
       );
 
       if (!completion.ok) {
@@ -2173,7 +2174,10 @@ export const submitPurchaseTrip = async (req, res) => {
       await connection.commit();
       return res.json({
         success: true,
-        message: "Empty cylinder trip and load completed successfully",
+        message: completion.alreadyCompleted
+          ? "Empty cylinder trip completed successfully (return load was already completed)"
+          : "Empty cylinder trip and load completed successfully",
+        alreadyCompleted: Boolean(completion.alreadyCompleted),
         systemShortage: completion.systemShortage,
       });
     }
@@ -2388,7 +2392,8 @@ export const submitEmptyCylinderTrip = async (req, res) => {
       connection,
       trip.empty_load_id,
       resolvedInvoiceUrl,
-      req.user.agency_id
+      req.user.agency_id,
+      { allowAlreadyCompleted: true }
     );
 
     if (!completion.ok) {
@@ -2404,7 +2409,10 @@ export const submitEmptyCylinderTrip = async (req, res) => {
 
     return res.json({
       success: true,
-      message: "Empty cylinder trip completed successfully",
+      message: completion.alreadyCompleted
+        ? "Empty cylinder trip completed successfully (return load was already completed)"
+        : "Empty cylinder trip completed successfully",
+      alreadyCompleted: Boolean(completion.alreadyCompleted),
       systemShortage: completion.systemShortage,
       data: overview,
     });

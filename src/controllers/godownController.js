@@ -1645,6 +1645,14 @@ export const getStockOutLoads = async (req, res) => {
           ORDER BY pt2.id DESC
           LIMIT 1
         ) AS trip_number,
+        (
+          SELECT pt2.status
+          FROM purchase_trips pt2
+          WHERE pt2.empty_load_id = ecl.id
+            AND pt2.status <> 'CANCELLED'
+          ORDER BY pt2.id DESC
+          LIMIT 1
+        ) AS trip_status,
 
         d.id AS driver_id,
         d.vehicle_number,
@@ -1960,6 +1968,14 @@ export const getStockOutLoadDetail = async (req, res) => {
           ORDER BY pt2.id DESC
           LIMIT 1
         ) AS trip_number,
+        (
+          SELECT pt2.status
+          FROM purchase_trips pt2
+          WHERE pt2.empty_load_id = ecl.id
+            AND pt2.status <> 'CANCELLED'
+          ORDER BY pt2.id DESC
+          LIMIT 1
+        ) AS trip_status,
 
         d.vehicle_number,
         u.name AS driver_name
@@ -2059,6 +2075,7 @@ export const getStockOutLoadDetail = async (req, res) => {
         notes: first.reject_reason || null,
         tripId: first.trip_id || null,
         tripNumber: first.trip_number ? Number(first.trip_number) : null,
+        tripStatus: first.trip_status || null,
         qty: emptyQty + defectiveQty,
         empty_qty: emptyQty,
         defective_qty: defectiveQty,
