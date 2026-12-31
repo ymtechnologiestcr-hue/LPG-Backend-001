@@ -126,7 +126,16 @@ export const getCustomerComplaints = async (req, res) => {
         u.name AS customer_name,
         u.phone AS customer_phone,
         u.email AS customer_email,
-        COALESCE(a.address, '') AS address,
+        COALESCE(
+          (
+            SELECT a.address
+            FROM addresses a
+            WHERE a.user_id = u.id
+            ORDER BY a.is_default DESC, a.id DESC
+            LIMIT 1
+          ),
+          ''
+        ) AS address,
         cc.issue_type,
         cc.description,
         cc.priority,
@@ -137,14 +146,18 @@ export const getCustomerComplaints = async (req, res) => {
           ELSE cc.status
         END AS workflow_status,
         cc.assigned_to,
-        ad.id AS driver_id,
+        (
+          SELECT ad.id
+          FROM drivers ad
+          WHERE ad.user_id = cc.assigned_to
+          ORDER BY ad.id DESC
+          LIMIT 1
+        ) AS driver_id,
         COALESCE(au.name, '') AS assigned_to_name,
         DATE_FORMAT(cc.created_at, '%Y-%m-%d %H:%i:%s') AS created_at
       FROM customer_complaints cc
       INNER JOIN users u ON u.id = cc.customer_id
-      LEFT JOIN addresses a ON a.user_id = u.id AND a.is_default = 1
       LEFT JOIN users au ON au.id = cc.assigned_to
-      LEFT JOIN drivers ad ON ad.user_id = cc.assigned_to
       ${whereClause}
       ORDER BY cc.created_at DESC, cc.id DESC
       LIMIT ?
