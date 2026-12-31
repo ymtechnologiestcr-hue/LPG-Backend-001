@@ -7,6 +7,7 @@ import {
   upsertAgencyStockRow,
 } from "../utils/agencyStockScope.js";
 import { recordPurchaseInDailySnapshot } from "../utils/stockLedger.js";
+import { getAvailableCashBalance } from "./cashierController.js";
 
 const toNum = (v) => {
   const n = Number(v || 0);
@@ -14,6 +15,12 @@ const toNum = (v) => {
 };
 
 const round2 = (v) => Math.round(toNum(v) * 100) / 100;
+
+const formatInr = (val) =>
+  `₹${round2(val).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+const insufficientCashMessage = (availableCash, requiredAmount) =>
+  `Insufficient cash balance. Available ${formatInr(availableCash)}, required ${formatInr(requiredAmount)}. Please try again later when the balance is available, or choose Bank / Credit.`;
 
 export const getCashierPurchaseCatalog = async (req, res) => {
   try {
@@ -320,6 +327,46 @@ export const settleCashierDriverPurchase = async (req, res) => {
       return res.status(404).json({ success: false, message: "Purchase load not found" });
     }
 
+    const isCredit = settlementMode === "CREDIT";
+    const paidOnCredit = load.settlement_mode === "CREDIT" ? round2(load.amount_paid) : 0;
+    if (paidOnCredit > 0 && (!isCredit || invoiceAmount < paidOnCredit)) {
+      await connection.rollback();
+      return res.status(409).json({ success: false, message: "Keep this invoice on credit and cover all payments already recorded." });
+    }
+
+    if (settlementMode === "CASH") {
+      const availableCash = round2(await getAvailableCashBalance(connection, agencyId));
+      let alreadyDeductedInWindow = 0;
+      if (load.settlement_mode === "CASH" && load.invoice_amount !== null) {
+        const [[inWindow]] = await connection.query(
+          `SELECT 1 AS ok
+           FROM purchase_loads pl
+           WHERE pl.id = ? AND pl.agency_id = ?
+             AND (
+               CASE
+                 WHEN (SELECT MAX(created_at) FROM cashier_closings WHERE agency_id = ?) IS NOT NULL
+                   THEN COALESCE(pl.settled_at, pl.created_at) > (SELECT MAX(created_at) FROM cashier_closings WHERE agency_id = ?)
+                 ELSE DATE(COALESCE(pl.settled_at, pl.created_at)) = CURDATE()
+               END
+             )
+           LIMIT 1`,
+          [loadId, agencyId, agencyId, agencyId]
+        );
+        if (inWindow) alreadyDeductedInWindow = round2(load.invoice_amount);
+      }
+      const additionalCashNeeded = round2(Math.max(0, invoiceAmount - alreadyDeductedInWindow));
+      if (additionalCashNeeded > availableCash + 0.001) {
+        await connection.rollback();
+        return res.status(400).json({
+          success: false,
+          code: "INSUFFICIENT_CASH_BALANCE",
+          message: insufficientCashMessage(availableCash, additionalCashNeeded),
+          availableCash,
+          requestedAmount: additionalCashNeeded,
+        });
+      }
+    }
+
     if (normalizedLines) {
       const [items] = await connection.query(
         "SELECT id, quantity FROM purchase_load_items WHERE load_id = ? FOR UPDATE", [loadId]
@@ -348,12 +395,6 @@ export const settleCashierDriverPurchase = async (req, res) => {
       );
     }
 
-    const isCredit = settlementMode === "CREDIT";
-    const paidOnCredit = load.settlement_mode === "CREDIT" ? round2(load.amount_paid) : 0;
-    if (paidOnCredit > 0 && (!isCredit || invoiceAmount < paidOnCredit)) {
-      await connection.rollback();
-      return res.status(409).json({ success: false, message: "Keep this invoice on credit and cover all payments already recorded." });
-    }
     const initialPaid = isCredit ? paidOnCredit : invoiceAmount;
     const nextStatus = initialPaid >= invoiceAmount ? "SETTLED" : initialPaid ? "PARTIAL" : "PENDING";
 
@@ -555,6 +596,20 @@ export const createCashierOfficePurchase = async (req, res) => {
     const amountPaid = isCredit ? 0 : totalAmount;
     const settlementStatus = isCredit ? "PENDING" : "SETTLED";
 
+    if (settlementMode === "CASH") {
+      const availableCash = round2(await getAvailableCashBalance(connection, agencyId));
+      if (totalAmount > availableCash + 0.001) {
+        await connection.rollback();
+        return res.status(400).json({
+          success: false,
+          code: "INSUFFICIENT_CASH_BALANCE",
+          message: insufficientCashMessage(availableCash, totalAmount),
+          availableCash,
+          requestedAmount: totalAmount,
+        });
+      }
+    }
+
     const [insertRes] = await connection.query(
       `
       INSERT INTO office_purchases (
@@ -747,6 +802,20 @@ export const settleCashierPurchaseCredit = async (req, res) => {
 
     const newPaid = round2(Math.min(totalDue, currentPaid + amount));
     const newStatus = newPaid >= totalDue - 0.01 ? "SETTLED" : "PARTIAL";
+
+    if (paymentMode === "CASH" && sourceType !== "RETURN") {
+      const availableCash = round2(await getAvailableCashBalance(connection, agencyId));
+      if (amount > availableCash + 0.001) {
+        await connection.rollback();
+        return res.status(400).json({
+          success: false,
+          code: "INSUFFICIENT_CASH_BALANCE",
+          message: insufficientCashMessage(availableCash, amount),
+          availableCash,
+          requestedAmount: amount,
+        });
+      }
+    }
 
     await connection.query(
       `INSERT INTO purchase_credit_payments

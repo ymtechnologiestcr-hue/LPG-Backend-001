@@ -738,7 +738,7 @@ const getCashLedger = async (connection, makeDateCond, agency_id) => {
 // - If the day is closed, only the retained in-office cash (petty cash) remains in cashier custody.
 // - If the day is open, opening balance (amount declared at Start Day) + approved cash in − approved cash out.
 // This is the ceiling for any new cash payout: you can never pay out more cash than you are holding.
-const getAvailableCashBalance = async (connection, agency_id = 1) => {
+export const getAvailableCashBalance = async (connection, agency_id = 1) => {
   const dayIsOpen = await isCashierDayOpen(connection, agency_id);
   if (!dayIsOpen) {
     const latest = await getLatestClosing(connection, agency_id);
