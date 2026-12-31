@@ -1974,6 +1974,14 @@ export const getCashierTransferVoucherRequests = async (req, res) => {
   const connection = await db.getConnection();
 
   try {
+    const agencyId = Number(req.user?.agency_id);
+    if (!agencyId) {
+      return res.status(403).json({
+        success: false,
+        message: "Agency context is required",
+      });
+    }
+
     const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
     let startDate = DATE_ONLY.test(String(req.query.startDate || ""))
       ? String(req.query.startDate)
@@ -1990,16 +1998,19 @@ export const getCashierTransferVoucherRequests = async (req, res) => {
     }
     const hasRange = Boolean(startDate && endDate);
     const dateClause = hasRange ? "AND DATE(t.created_at) BETWEEN ? AND ?" : "";
-    const queryParams = hasRange ? [startDate, endDate] : [];
+    const queryParams = [agencyId];
+    if (hasRange) {
+      queryParams.push(startDate, endDate);
+    }
 
     await ensureTransferVoucherPaymentColumns(connection);
 
     const status = String(req.query.status || "ALL").toUpperCase();
     const whereClause =
       status === "PENDING"
-        ? "WHERE t.status = 'PENDING_MANAGER'"
+        ? "AND t.status = 'PENDING_MANAGER'"
         : status === "APPROVED"
-          ? "WHERE t.status = 'APPROVED'"
+          ? "AND t.status = 'APPROVED'"
           : "";
 
     const [rows] = await connection.query(
@@ -2035,6 +2046,7 @@ export const getCashierTransferVoucherRequests = async (req, res) => {
       INNER JOIN users old_u ON old_u.id = t.existing_customer_id
       LEFT JOIN users new_u ON new_u.id = t.new_customer_id
       LEFT JOIN customer_transfer_agencies cta ON cta.transfer_id = t.id
+      WHERE t.agency_id = ?
       ${whereClause}
       ${dateClause}
       ORDER BY t.created_at DESC, t.id DESC
@@ -2084,6 +2096,14 @@ export const collectCashierTransferVoucherRequest = async (req, res) => {
   const connection = await db.getConnection();
 
   try {
+    const agencyId = Number(req.user?.agency_id);
+    if (!agencyId) {
+      return res.status(403).json({
+        success: false,
+        message: "Agency context is required",
+      });
+    }
+
     await ensureTransferVoucherPaymentColumns(connection);
 
     const requestId = Number(req.params.requestId);
@@ -2131,8 +2151,8 @@ export const collectCashierTransferVoucherRequest = async (req, res) => {
     // exceed the cash currently in the drawer.
     if (paymentMode === "CASH") {
       const [transferRows] = await connection.query(
-        "SELECT deposit_liability FROM customer_connection_transfers WHERE id = ? AND status = 'PENDING_MANAGER' LIMIT 1",
-        [requestId],
+        "SELECT deposit_liability FROM customer_connection_transfers WHERE id = ? AND status = 'PENDING_MANAGER' AND agency_id = ? LIMIT 1",
+        [requestId, agencyId],
       );
 
       if (!transferRows.length) {
@@ -2145,7 +2165,7 @@ export const collectCashierTransferVoucherRequest = async (req, res) => {
       const transferAmount = Number(transferRows[0].deposit_liability || 0);
       const availableCash = await getAvailableCashBalance(
         connection,
-        req.user?.agency_id || 1,
+        agencyId,
       );
       if (transferAmount > availableCash) {
         return res.status(400).json({
@@ -2167,7 +2187,7 @@ export const collectCashierTransferVoucherRequest = async (req, res) => {
         cashier_remarks = ?,
         status = 'APPROVED',
         updated_at = NOW()
-      WHERE id = ? AND status = 'PENDING_MANAGER'
+      WHERE id = ? AND status = 'PENDING_MANAGER' AND agency_id = ?
       `,
       [
         paymentMode,
@@ -2175,6 +2195,7 @@ export const collectCashierTransferVoucherRequest = async (req, res) => {
         splitPaymentsJson,
         remarks || null,
         requestId,
+        agencyId,
       ],
     );
 
@@ -2205,6 +2226,14 @@ export const getCashierNewConnectionRequests = async (req, res) => {
   const connection = await db.getConnection();
 
   try {
+    const agencyId = Number(req.user?.agency_id);
+    if (!agencyId) {
+      return res.status(403).json({
+        success: false,
+        message: "Agency context is required",
+      });
+    }
+
     const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
     let startDate = DATE_ONLY.test(String(req.query.startDate || ""))
       ? String(req.query.startDate)
@@ -2223,16 +2252,19 @@ export const getCashierNewConnectionRequests = async (req, res) => {
     const dateClause = hasRange
       ? "AND DATE(cnc.created_at) BETWEEN ? AND ?"
       : "";
-    const queryParams = hasRange ? [startDate, endDate] : [];
+    const queryParams = [agencyId];
+    if (hasRange) {
+      queryParams.push(startDate, endDate);
+    }
 
     await ensureNewConnectionCashierTables(connection);
 
     const status = String(req.query.status || "ALL").toUpperCase();
     const whereClause =
       status === "PENDING"
-        ? "WHERE cnc.payment_status = 'PENDING_PAYMENT'"
+        ? "AND cnc.payment_status = 'PENDING_PAYMENT'"
         : status === "APPROVED" || status === "PAID"
-          ? "WHERE cnc.payment_status = 'PAID'"
+          ? "AND cnc.payment_status = 'PAID'"
           : "";
 
     const [rows] = await connection.query(
@@ -2283,6 +2315,7 @@ export const getCashierNewConnectionRequests = async (req, res) => {
       INNER JOIN users u ON u.id = cnc.user_id
       LEFT JOIN customer_new_connection_products ncp ON ncp.connection_id = cnc.id
       LEFT JOIN products p ON p.id = ncp.product_id
+      WHERE cnc.agency_id = ?
       ${whereClause}
       ${dateClause}
       GROUP BY
@@ -2363,6 +2396,14 @@ export const collectCashierNewConnectionRequest = async (req, res) => {
   const connection = await db.getConnection();
 
   try {
+    const agencyId = Number(req.user?.agency_id);
+    if (!agencyId) {
+      return res.status(403).json({
+        success: false,
+        message: "Agency context is required",
+      });
+    }
+
     await ensureNewConnectionCashierTables(connection);
 
     const requestId = Number(req.params.requestId);
@@ -2412,7 +2453,7 @@ export const collectCashierNewConnectionRequest = async (req, res) => {
         payment_status = 'PAID',
         paid_at = NOW(),
         updated_at = NOW()
-      WHERE id = ? AND payment_status = 'PENDING_PAYMENT'
+      WHERE id = ? AND payment_status = 'PENDING_PAYMENT' AND agency_id = ?
       `,
       [
         paymentMode,
@@ -2420,6 +2461,7 @@ export const collectCashierNewConnectionRequest = async (req, res) => {
         splitPaymentsJson,
         remarks || null,
         requestId,
+        agencyId,
       ],
     );
 
