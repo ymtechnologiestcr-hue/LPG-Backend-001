@@ -1,6 +1,10 @@
 import { iocAmountSql } from "../utils/onlineAmounts.js";
 import db from "../config/db.js";
 import { toIstSql } from "../utils/sqlTimezone.js";
+import {
+  getEntryPaymentBreakdown,
+  summarizePaymentRows,
+} from "../utils/splitPayments.js";
 
 /**
  * Cashier Reports Controller
@@ -513,6 +517,7 @@ export const getCashierTotalCollectionReport = async (req, res) => {
         COALESCE(pr.consumer_number_snapshot, cu.consumer_number, '-') AS consumer_number,
         'PR Penalty' AS service_type,
         COALESCE(pr.payment_mode, 'CASH') AS payment_mode,
+        pr.split_payments AS split_payments,
         pr.penalty_amount AS amount_received
       FROM customer_pr_penalties pr
       LEFT JOIN users cu ON cu.id = pr.customer_id
@@ -533,6 +538,7 @@ export const getCashierTotalCollectionReport = async (req, res) => {
         COALESCE(cu.consumer_number, '-') AS consumer_number,
         'Name Change' AS service_type,
         COALESCE(nc.payment_mode, 'CASH') AS payment_mode,
+        nc.split_payments AS split_payments,
         nc.service_fee AS amount_received
       FROM customer_name_change_requests nc
       LEFT JOIN users cu ON cu.id = nc.customer_id
@@ -553,6 +559,7 @@ export const getCashierTotalCollectionReport = async (req, res) => {
         COALESCE(cu.consumer_number, '-') AS consumer_number,
         'New Connection' AS service_type,
         COALESCE(cnc.payment_mode, 'CASH') AS payment_mode,
+        cnc.split_payments AS split_payments,
         cnc.total_amount AS amount_received
       FROM customer_new_connections cnc
       LEFT JOIN users cu ON cu.id = cnc.user_id
@@ -568,6 +575,11 @@ export const getCashierTotalCollectionReport = async (req, res) => {
     const customerServiceList = combinedCustomerService.map((r, idx) => {
       const amt = Number(r.amount_received || 0);
       totalCustomerService += amt;
+      const breakdown = getEntryPaymentBreakdown({
+        payment_mode: r.payment_mode,
+        amount: amt,
+        split_payments: r.split_payments,
+      });
       return {
         slNo: idx + 1,
         date: r.date,
@@ -576,6 +588,8 @@ export const getCashierTotalCollectionReport = async (req, res) => {
         consumerNumber: r.consumer_number,
         serviceType: r.service_type,
         paymentMode: r.payment_mode,
+        splitPayments: breakdown.split_payments,
+        cashAmount: breakdown.cash_amount,
         amountReceived: amt,
       };
     });
@@ -590,6 +604,7 @@ export const getCashierTotalCollectionReport = async (req, res) => {
         COALESCE(u.name, 'Cashier Counter') AS received_from,
         COALESCE(cr.description, cr.receipt_type, 'General Receipt') AS receipt_description,
         COALESCE(cr.payment_mode, 'CASH') AS payment_mode,
+        cr.split_payments AS split_payments,
         cr.amount AS amount_received
       FROM cashier_receipts cr
       LEFT JOIN users u ON u.id = cr.cashier_id
@@ -604,6 +619,11 @@ export const getCashierTotalCollectionReport = async (req, res) => {
     const otherReceiptsList = receiptsRows.map((r, idx) => {
       const amt = Number(r.amount_received || 0);
       totalOtherReceipts += amt;
+      const breakdown = getEntryPaymentBreakdown({
+        payment_mode: r.payment_mode,
+        amount: amt,
+        split_payments: r.split_payments,
+      });
       return {
         slNo: idx + 1,
         date: r.date,
@@ -611,6 +631,8 @@ export const getCashierTotalCollectionReport = async (req, res) => {
         receivedFrom: r.received_from,
         receiptDescription: r.receipt_description,
         paymentMode: r.payment_mode,
+        splitPayments: breakdown.split_payments,
+        cashAmount: breakdown.cash_amount,
         amountReceived: amt,
       };
     });
@@ -653,8 +675,8 @@ export const getCashierTotalCollectionReport = async (req, res) => {
           physicalCash: Math.round(
             (totalCashCollection +
               officeSalesList.filter((x) => x.paymentMode === "CASH").reduce((s, x) => s + x.totalAmount, 0) +
-              customerServiceList.filter((x) => x.paymentMode === "CASH").reduce((s, x) => s + x.amountReceived, 0) +
-              otherReceiptsList.filter((x) => x.paymentMode === "CASH").reduce((s, x) => s + x.amountReceived, 0)) *
+              customerServiceList.reduce((s, x) => s + Number(x.cashAmount || 0), 0) +
+              otherReceiptsList.reduce((s, x) => s + Number(x.cashAmount || 0), 0)) *
               100
           ) / 100,
           allCollections: Math.round(
@@ -875,58 +897,62 @@ export const getCashierConsolidatedCashReport = async (req, res) => {
     );
 
     // 3. Customer Service Cash (PR, Name Change, New Connection)
-    const [prCashIn] = await connection.query(
+    const [prCashInRows] = await connection.query(
       `
-      SELECT COALESCE(SUM(penalty_amount), 0) AS total, COUNT(*) AS count
+      SELECT penalty_amount, payment_mode, split_payments
       FROM customer_pr_penalties
-      WHERE agency_id = ? AND payment_status = 'PAID' AND payment_mode = 'CASH'
+      WHERE agency_id = ? AND payment_status = 'PAID' AND payment_mode IN ('CASH', 'SPLIT')
         AND COALESCE(paid_at, created_at) BETWEEN ? AND ?
       `,
       [agencyId, start, end]
     );
+    const prCashIn = [summarizePaymentRows(prCashInRows, { amountField: "penalty_amount" })];
 
-    const [ncCashIn] = await connection.query(
+    const [ncCashInRows] = await connection.query(
       `
-      SELECT COALESCE(SUM(service_fee), 0) AS total, COUNT(*) AS count
+      SELECT service_fee, payment_mode, split_payments
       FROM customer_name_change_requests
-      WHERE agency_id = ? AND status = 'APPROVED' AND payment_mode = 'CASH'
+      WHERE agency_id = ? AND status = 'APPROVED' AND payment_mode IN ('CASH', 'SPLIT')
         AND COALESCE(approved_at, created_at) BETWEEN ? AND ?
       `,
       [agencyId, start, end]
     );
+    const ncCashIn = [summarizePaymentRows(ncCashInRows, { amountField: "service_fee" })];
 
-    const [connCashIn] = await connection.query(
+    const [connCashInRows] = await connection.query(
       `
-      SELECT COALESCE(SUM(total_amount), 0) AS total, COUNT(*) AS count
+      SELECT total_amount, payment_mode, split_payments
       FROM customer_new_connections
-      WHERE agency_id = ? AND payment_status = 'PAID' AND payment_mode = 'CASH'
+      WHERE agency_id = ? AND payment_status = 'PAID' AND payment_mode IN ('CASH', 'SPLIT')
         AND COALESCE(paid_at, created_at) BETWEEN ? AND ?
       `,
       [agencyId, start, end]
     );
+    const connCashIn = [summarizePaymentRows(connCashInRows, { amountField: "total_amount" })];
 
     // 4. Other Cash Receipts
-    const [otherCashIn] = await connection.query(
+    const [otherCashInRows] = await connection.query(
       `
-      SELECT COALESCE(SUM(amount), 0) AS total, COUNT(*) AS count
+      SELECT amount, payment_mode, split_payments
       FROM cashier_receipts
-      WHERE agency_id = ? AND payment_mode = 'CASH'
+      WHERE agency_id = ? AND payment_mode IN ('CASH', 'SPLIT')
         AND created_at BETWEEN ? AND ?
       `,
       [agencyId, start, end]
     );
+    const otherCashIn = [summarizePaymentRows(otherCashInRows, { amountField: "amount" })];
 
     const cashInBreakdown = {
       driverCollectionsCash: Number(driverCashIn[0]?.total || 0),
       driverCollectionsCount: Number(driverCashIn[0]?.count || 0),
       officeSalesCash: Number(officeCashIn[0]?.total || 0),
       officeSalesCount: Number(officeCashIn[0]?.count || 0),
-      prPenaltiesCash: Number(prCashIn[0]?.total || 0),
-      nameChangesCash: Number(ncCashIn[0]?.total || 0),
-      newConnectionsCash: Number(connCashIn[0]?.total || 0),
+      prPenaltiesCash: Number(prCashIn[0]?.cash || 0),
+      nameChangesCash: Number(ncCashIn[0]?.cash || 0),
+      newConnectionsCash: Number(connCashIn[0]?.cash || 0),
       customerServiceCash:
-        Number(prCashIn[0]?.total || 0) + Number(ncCashIn[0]?.total || 0) + Number(connCashIn[0]?.total || 0),
-      otherReceiptsCash: Number(otherCashIn[0]?.total || 0),
+        Number(prCashIn[0]?.cash || 0) + Number(ncCashIn[0]?.cash || 0) + Number(connCashIn[0]?.cash || 0),
+      otherReceiptsCash: Number(otherCashIn[0]?.cash || 0),
     };
 
     const totalCashIn =
@@ -961,17 +987,33 @@ export const getCashierConsolidatedCashReport = async (req, res) => {
       [agencyId, start, end]
     );
 
-    // 3. Customer Connection Transfers Payouts (CASH)
-    const [transferCashOut] = await connection.query(
+    // 3. Customer Connection Transfers Payouts (CASH + SPLIT cash legs)
+    const [transferCashOutRows] = await connection.query(
       `
-      SELECT COALESCE(SUM(deposit_liability), 0) AS total, COUNT(*) AS count
+      SELECT deposit_liability, payment_mode, split_payments
       FROM customer_connection_transfers
       WHERE agency_id = ? AND status = 'APPROVED'
-        AND (payment_mode = 'CASH' OR payment_mode IS NULL)
+        AND (payment_mode IN ('CASH', 'SPLIT') OR payment_mode IS NULL)
         AND updated_at BETWEEN ? AND ?
       `,
       [agencyId, start, end]
     );
+    const transferCashOutSummary = summarizePaymentRows(transferCashOutRows, {
+      amountField: "deposit_liability",
+      treatNullAsCash: true,
+    });
+    const transferCashOut = [
+      {
+        total: transferCashOutSummary.cash,
+        count: transferCashOutRows.filter((row) =>
+          getEntryPaymentBreakdown({
+            payment_mode: row.payment_mode || "CASH",
+            amount: row.deposit_liability,
+            split_payments: row.split_payments,
+          }).cash_amount > 0
+        ).length,
+      },
+    ];
 
     // 4. Purchases & Credit Settlements (CASH)
     const [drvPurCashOut] = await connection.query(
@@ -1102,60 +1144,100 @@ export const getCashierClosingCashReport = async (req, res) => {
     const start = `${targetDate} 00:00:00`;
     const end = `${targetDate} 23:59:59`;
 
-    // Cash In for target date
-    const [cashInRes] = await connection.query(
-      `
-      SELECT
-        (
-          SELECT COALESCE(SUM(sh.amount), 0)
-          FROM settlement_history sh
-          LEFT JOIN sales s ON s.id = sh.sale_id
-          WHERE sh.agency_id = ? AND COALESCE(sh.settled_at, sh.created_at) BETWEEN ? AND ?
-            AND sh.status = 'SETTLED'
-            AND (s.payment_method = 'CASH' OR (s.payment_method IS NULL AND sh.method = 'CASH'))
-        ) AS driver_cash,
-        (
-          SELECT COALESCE(SUM(p.amount), 0)
-          FROM payments p
-          INNER JOIN sales s ON s.id = p.sale_id
-          WHERE p.status = 'SUCCESS' AND s.sales_from = 'CASHIER' AND s.agency_id = ?
-            AND p.method = 'CASH' AND p.created_at BETWEEN ? AND ?
-        ) AS office_cash,
-        (
-          SELECT COALESCE(SUM(penalty_amount), 0)
-          FROM customer_pr_penalties
-          WHERE agency_id = ? AND payment_status = 'PAID' AND payment_mode = 'CASH'
-            AND COALESCE(paid_at, created_at) BETWEEN ? AND ?
-        ) AS pr_cash,
-        (
-          SELECT COALESCE(SUM(service_fee), 0)
-          FROM customer_name_change_requests
-          WHERE agency_id = ? AND status = 'APPROVED' AND payment_mode = 'CASH'
-            AND COALESCE(approved_at, created_at) BETWEEN ? AND ?
-        ) AS nc_cash,
-        (
-          SELECT COALESCE(SUM(total_amount), 0)
-          FROM customer_new_connections
-          WHERE agency_id = ? AND payment_status = 'PAID' AND payment_mode = 'CASH'
-            AND COALESCE(paid_at, created_at) BETWEEN ? AND ?
-        ) AS conn_cash,
-        (
-          SELECT COALESCE(SUM(amount), 0)
-          FROM cashier_receipts
-          WHERE agency_id = ? AND payment_mode = 'CASH' AND created_at BETWEEN ? AND ?
-        ) AS other_cash
-      `,
-      [agencyId, start, end, agencyId, start, end, agencyId, start, end, agencyId, start, end, agencyId, start, end, agencyId, start, end]
-    );
+    // Cash In for target date (including cash legs of SPLIT payments)
+    const [
+      [cashInRes],
+      [closingPrRows],
+      [closingNcRows],
+      [closingConnRows],
+      [closingOtherRows],
+      [closingTransferRows],
+    ] = await Promise.all([
+      connection.query(
+        `
+        SELECT
+          (
+            SELECT COALESCE(SUM(sh.amount), 0)
+            FROM settlement_history sh
+            LEFT JOIN sales s ON s.id = sh.sale_id
+            WHERE sh.agency_id = ? AND COALESCE(sh.settled_at, sh.created_at) BETWEEN ? AND ?
+              AND sh.status = 'SETTLED'
+              AND (s.payment_method = 'CASH' OR (s.payment_method IS NULL AND sh.method = 'CASH'))
+          ) AS driver_cash,
+          (
+            SELECT COALESCE(SUM(p.amount), 0)
+            FROM payments p
+            INNER JOIN sales s ON s.id = p.sale_id
+            WHERE p.status = 'SUCCESS' AND s.sales_from = 'CASHIER' AND s.agency_id = ?
+              AND p.method = 'CASH' AND p.created_at BETWEEN ? AND ?
+          ) AS office_cash
+        `,
+        [agencyId, start, end, agencyId, start, end]
+      ),
+      connection.query(
+        `
+        SELECT penalty_amount, payment_mode, split_payments
+        FROM customer_pr_penalties
+        WHERE agency_id = ? AND payment_status = 'PAID' AND payment_mode IN ('CASH', 'SPLIT')
+          AND COALESCE(paid_at, created_at) BETWEEN ? AND ?
+        `,
+        [agencyId, start, end]
+      ),
+      connection.query(
+        `
+        SELECT service_fee, payment_mode, split_payments
+        FROM customer_name_change_requests
+        WHERE agency_id = ? AND status = 'APPROVED' AND payment_mode IN ('CASH', 'SPLIT')
+          AND COALESCE(approved_at, created_at) BETWEEN ? AND ?
+        `,
+        [agencyId, start, end]
+      ),
+      connection.query(
+        `
+        SELECT total_amount, payment_mode, split_payments
+        FROM customer_new_connections
+        WHERE agency_id = ? AND payment_status = 'PAID' AND payment_mode IN ('CASH', 'SPLIT')
+          AND COALESCE(paid_at, created_at) BETWEEN ? AND ?
+        `,
+        [agencyId, start, end]
+      ),
+      connection.query(
+        `
+        SELECT amount, payment_mode, split_payments
+        FROM cashier_receipts
+        WHERE agency_id = ? AND payment_mode IN ('CASH', 'SPLIT') AND created_at BETWEEN ? AND ?
+        `,
+        [agencyId, start, end]
+      ),
+      connection.query(
+        `
+        SELECT deposit_liability, payment_mode, split_payments
+        FROM customer_connection_transfers
+        WHERE agency_id = ? AND status = 'APPROVED'
+          AND (payment_mode IN ('CASH', 'SPLIT') OR payment_mode IS NULL)
+          AND updated_at BETWEEN ? AND ?
+        `,
+        [agencyId, start, end]
+      ),
+    ]);
+
+    const closingPrCash = summarizePaymentRows(closingPrRows, { amountField: "penalty_amount" }).cash;
+    const closingNcCash = summarizePaymentRows(closingNcRows, { amountField: "service_fee" }).cash;
+    const closingConnCash = summarizePaymentRows(closingConnRows, { amountField: "total_amount" }).cash;
+    const closingOtherCash = summarizePaymentRows(closingOtherRows, { amountField: "amount" }).cash;
+    const closingTransferCash = summarizePaymentRows(closingTransferRows, {
+      amountField: "deposit_liability",
+      treatNullAsCash: true,
+    }).cash;
 
     const r = cashInRes[0] || {};
     const totalCashIn =
       Number(r.driver_cash || 0) +
       Number(r.office_cash || 0) +
-      Number(r.pr_cash || 0) +
-      Number(r.nc_cash || 0) +
-      Number(r.conn_cash || 0) +
-      Number(r.other_cash || 0);
+      closingPrCash +
+      closingNcCash +
+      closingConnCash +
+      closingOtherCash;
 
     // Cash Out for target date
     const [cashOutRes] = await connection.query(
@@ -1177,13 +1259,6 @@ export const getCashierClosingCashReport = async (req, res) => {
             AND created_at BETWEEN ? AND ?
         ) AS office_exp,
         (
-          SELECT COALESCE(SUM(deposit_liability), 0)
-          FROM customer_connection_transfers
-          WHERE agency_id = ? AND status = 'APPROVED'
-            AND (payment_mode = 'CASH' OR payment_mode IS NULL)
-            AND updated_at BETWEEN ? AND ?
-        ) AS transfer_payout,
-        (
           SELECT COALESCE(SUM(invoice_amount), 0)
           FROM purchase_loads
           WHERE agency_id = ? AND settlement_mode = 'CASH'
@@ -1204,14 +1279,14 @@ export const getCashierClosingCashReport = async (req, res) => {
             AND COALESCE(payment_date, DATE(created_at)) BETWEEN DATE(?) AND DATE(?)
         ) AS cred_pur_cash
       `,
-      [agencyId, targetDate, targetDate, agencyId, start, end, agencyId, start, end, agencyId, start, end, agencyId, start, end, agencyId, start, end]
+      [agencyId, targetDate, targetDate, agencyId, start, end, agencyId, start, end, agencyId, start, end, agencyId, start, end]
     );
 
     const o = cashOutRes[0] || {};
     const totalCashOut =
       Number(o.driver_exp || 0) +
       Number(o.office_exp || 0) +
-      Number(o.transfer_payout || 0) +
+      closingTransferCash +
       Number(o.drv_pur_cash || 0) +
       Number(o.off_pur_cash || 0) +
       Number(o.cred_pur_cash || 0);

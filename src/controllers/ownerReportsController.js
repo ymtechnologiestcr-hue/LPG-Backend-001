@@ -5,6 +5,7 @@ import {
   getAgencyProductSqlFilter,
 } from "../utils/agencyStockScope.js";
 import { toIstSql } from "../utils/sqlTimezone.js";
+import { summarizePaymentRows } from "../utils/splitPayments.js";
 
 const getISTTodayStr = () => {
   const formatter = new Intl.DateTimeFormat("en-CA", {
@@ -2099,19 +2100,21 @@ export const getOwnerCashFlowReport = async (req, res) => {
     );
     const creditPaymentsReceived = Number(creditPayments[0]?.total || 0);
 
-    // 5. Other Cash Receipts
+    // 5. Other Cash Receipts (including cash legs of SPLIT payments)
     const [otherReceipts] = await connection.query(
       `
-      SELECT COALESCE(SUM(amount), 0) AS total
+      SELECT amount, payment_mode, split_payments
       FROM cashier_receipts
       WHERE agency_id = ?
-        AND payment_mode = 'CASH'
+        AND payment_mode IN ('CASH', 'SPLIT')
         AND receipt_type != 'CREDIT_PAYMENT'
         AND created_at BETWEEN ? AND ?
       `,
       [agencyId, start, end]
     );
-    const otherCashReceipts = Number(otherReceipts[0]?.total || 0);
+    const otherCashReceipts = summarizePaymentRows(otherReceipts, {
+      amountField: "amount",
+    }).cash;
 
     const totalCashInflows = driverCashCollections + officeSalesCash + creditPaymentsReceived + otherCashReceipts;
 

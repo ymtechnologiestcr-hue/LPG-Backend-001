@@ -8,6 +8,11 @@ import { syncTodaySnapshotWithLiveStock } from "../utils/stockLedger.js";
 import { resolvePublicMediaUrl } from "../utils/mediaUrl.js";
 import { toIstSql } from "../utils/sqlTimezone.js";
 import {
+  extractAndValidateSplitPayments,
+  getEntryPaymentBreakdown,
+  summarizePaymentRows,
+} from "../utils/splitPayments.js";
+import {
   CUSTOMER_TYPE,
   canCustomerReturnCylinder,
   isCylinderProduct,
@@ -502,13 +507,13 @@ const getCashLedger = async (connection, makeDateCond, agency_id) => {
     [drv],
     [onl],
     [off],
-    [pr],
-    [nc],
-    [cn],
-    [cr],
+    [prRows],
+    [ncRows],
+    [cnRows],
+    [crRows],
     [exp],
     [oe],
-    [tv],
+    [tvRows],
     [pl],
     [op],
     [pcp],
@@ -559,41 +564,25 @@ const getCashLedger = async (connection, makeDateCond, agency_id) => {
       [agency_id, ...offC.params],
     ),
     db.query(
-      `SELECT
-         COALESCE(SUM(CASE WHEN pr.payment_mode = 'CASH' THEN pr.penalty_amount ELSE 0 END), 0) AS cash,
-         COALESCE(SUM(CASE WHEN pr.payment_mode IN ('UPI','CARD') THEN pr.penalty_amount ELSE 0 END), 0) AS upi,
-         COALESCE(SUM(CASE WHEN pr.payment_mode = 'BANK_TRANSFER' THEN pr.penalty_amount ELSE 0 END), 0) AS bank,
-         COUNT(*) AS cnt
+      `SELECT pr.penalty_amount, pr.payment_mode, pr.split_payments
        FROM customer_pr_penalties pr
        WHERE pr.payment_status = 'PAID' AND pr.agency_id = ? ${prC.sql}`,
       [agency_id, ...prC.params],
     ),
     db.query(
-      `SELECT
-         COALESCE(SUM(CASE WHEN nc.payment_mode = 'CASH' THEN nc.service_fee ELSE 0 END), 0) AS cash,
-         COALESCE(SUM(CASE WHEN nc.payment_mode IN ('UPI','CARD') THEN nc.service_fee ELSE 0 END), 0) AS upi,
-         COALESCE(SUM(CASE WHEN nc.payment_mode = 'BANK_TRANSFER' THEN nc.service_fee ELSE 0 END), 0) AS bank,
-         COUNT(*) AS cnt
+      `SELECT nc.service_fee, nc.payment_mode, nc.split_payments
        FROM customer_name_change_requests nc
        WHERE nc.status = 'APPROVED' AND nc.agency_id = ? ${ncC.sql}`,
       [agency_id, ...ncC.params],
     ),
     db.query(
-      `SELECT
-         COALESCE(SUM(CASE WHEN cnc.payment_mode = 'CASH' THEN cnc.total_amount ELSE 0 END), 0) AS cash,
-         COALESCE(SUM(CASE WHEN cnc.payment_mode IN ('UPI','CARD') THEN cnc.total_amount ELSE 0 END), 0) AS upi,
-         COALESCE(SUM(CASE WHEN cnc.payment_mode = 'BANK_TRANSFER' THEN cnc.total_amount ELSE 0 END), 0) AS bank,
-         COUNT(*) AS cnt
+      `SELECT cnc.total_amount, cnc.payment_mode, cnc.split_payments
        FROM customer_new_connections cnc
        WHERE cnc.payment_status = 'PAID' AND cnc.agency_id = ? ${cnC.sql}`,
       [agency_id, ...cnC.params],
     ),
     db.query(
-      `SELECT
-         COALESCE(SUM(CASE WHEN cr.payment_mode = 'CASH' THEN cr.amount ELSE 0 END), 0) AS cash,
-         COALESCE(SUM(CASE WHEN cr.payment_mode IN ('UPI','CARD') THEN cr.amount ELSE 0 END), 0) AS upi,
-         COALESCE(SUM(CASE WHEN cr.payment_mode = 'BANK_TRANSFER' THEN cr.amount ELSE 0 END), 0) AS bank,
-         COUNT(*) AS cnt
+      `SELECT cr.amount, cr.payment_mode, cr.split_payments
        FROM cashier_receipts cr
        WHERE cr.agency_id = ? ${crC.sql}`,
       [agency_id, ...crC.params],
@@ -619,11 +608,7 @@ const getCashLedger = async (connection, makeDateCond, agency_id) => {
       [agency_id, ...oeC.params],
     ),
     db.query(
-      `SELECT COALESCE(SUM(t.deposit_liability), 0) AS total,
-              COALESCE(SUM(CASE WHEN t.payment_mode = 'CASH' THEN t.deposit_liability ELSE 0 END), 0) AS cash,
-              COALESCE(SUM(CASE WHEN t.payment_mode IN ('UPI','CARD') THEN t.deposit_liability ELSE 0 END), 0) AS upi,
-              COALESCE(SUM(CASE WHEN t.payment_mode = 'BANK_TRANSFER' THEN t.deposit_liability ELSE 0 END), 0) AS bank,
-              COUNT(*) AS cnt
+      `SELECT t.deposit_liability, t.payment_mode, t.split_payments
        FROM customer_connection_transfers t
        WHERE t.status = 'APPROVED' AND t.agency_id = ? ${tvC.sql}`,
       [agency_id, ...tvC.params],
@@ -674,6 +659,22 @@ const getCashLedger = async (connection, makeDateCond, agency_id) => {
       [agency_id, ...pcpC.params],
     ).catch(() => [[{ cash: 0, bank: 0, total: 0, cnt: 0 }]]),
   ]);
+
+  const pr = [
+    summarizePaymentRows(prRows, { amountField: "penalty_amount" }),
+  ];
+  const nc = [
+    summarizePaymentRows(ncRows, { amountField: "service_fee" }),
+  ];
+  const cn = [
+    summarizePaymentRows(cnRows, { amountField: "total_amount" }),
+  ];
+  const cr = [
+    summarizePaymentRows(crRows, { amountField: "amount" }),
+  ];
+  const tv = [
+    summarizePaymentRows(tvRows, { amountField: "deposit_liability" }),
+  ];
 
   const purRet = eclRet[0] || { total: 0, cash: 0, bank: 0, cnt: 0 };
   const purRetCred = eclCred[0] || { total: 0, cash: 0, bank: 0, cnt: 0 };
@@ -1594,22 +1595,24 @@ export const collectCashierPenaltyRequest = async (req, res) => {
   try {
     await ensureSplitPaymentsColumns(connection);
     const requestId = Number(req.params.requestId);
-    const payments = Array.isArray(req.body?.payments)
-      ? req.body.payments
-      : null;
-    let paymentMode = String(req.body?.paymentMode || "CASH").toUpperCase();
-    let paymentId = String(req.body?.paymentId || "").trim();
-    let splitPaymentsJson = null;
-
-    if (payments && payments.length > 0) {
-      paymentMode = "SPLIT";
-      paymentId =
-        payments
-          .map((p) => p.paymentId)
-          .filter(Boolean)
-          .join(",") || null;
-      splitPaymentsJson = JSON.stringify(payments);
+    const requestedMode = String(req.body?.paymentMode || "CASH")
+      .trim()
+      .toUpperCase();
+    const splitResult = extractAndValidateSplitPayments(req.body, {
+      requestedMode,
+    });
+    if (splitResult.error) {
+      return res.status(400).json({
+        success: false,
+        message: splitResult.error,
+      });
     }
+
+    let paymentMode = splitResult.isSplit ? "SPLIT" : requestedMode;
+    let paymentId = splitResult.isSplit
+      ? splitResult.paymentId
+      : String(req.body?.paymentId || "").trim();
+    let splitPaymentsJson = splitResult.splitPaymentsJson;
     const remarks = String(req.body?.remarks || "").trim();
 
     if (!requestId) {
@@ -1632,6 +1635,26 @@ export const collectCashierPenaltyRequest = async (req, res) => {
         success: false,
         message: "Payment ID is required for non-cash modes",
       });
+    }
+
+    if (splitResult.isSplit) {
+      const [prRows] = await connection.query(
+        `SELECT penalty_amount FROM customer_pr_penalties WHERE id = ? AND payment_status = 'UNPAID' AND agency_id = ? LIMIT 1`,
+        [requestId, req.user.agency_id],
+      );
+      if (!prRows.length) {
+        return res.status(404).json({
+          success: false,
+          message: "Pending request not found",
+        });
+      }
+      const expected = Number(prRows[0].penalty_amount || 0);
+      if (expected > 0 && Math.abs(splitResult.breakdown.total - expected) > 0.01) {
+        return res.status(400).json({
+          success: false,
+          message: `Sum of split payments (₹${splitResult.breakdown.total.toFixed(2)}) must equal the penalty amount (₹${expected.toFixed(2)}).`,
+        });
+      }
     }
 
     const [result] = await connection.query(
@@ -1786,22 +1809,24 @@ export const collectCashierNameChangeRequest = async (req, res) => {
   try {
     await ensureSplitPaymentsColumns(connection);
     const requestId = Number(req.params.requestId);
-    const payments = Array.isArray(req.body?.payments)
-      ? req.body.payments
-      : null;
-    let paymentMode = String(req.body?.paymentMode || "CASH").toUpperCase();
-    let paymentId = String(req.body?.paymentId || "").trim();
-    let splitPaymentsJson = null;
-
-    if (payments && payments.length > 0) {
-      paymentMode = "SPLIT";
-      paymentId =
-        payments
-          .map((p) => p.paymentId)
-          .filter(Boolean)
-          .join(",") || null;
-      splitPaymentsJson = JSON.stringify(payments);
+    const requestedMode = String(req.body?.paymentMode || "CASH")
+      .trim()
+      .toUpperCase();
+    const splitResult = extractAndValidateSplitPayments(req.body, {
+      requestedMode,
+    });
+    if (splitResult.error) {
+      return res.status(400).json({
+        success: false,
+        message: splitResult.error,
+      });
     }
+
+    let paymentMode = splitResult.isSplit ? "SPLIT" : requestedMode;
+    let paymentId = splitResult.isSplit
+      ? splitResult.paymentId
+      : String(req.body?.paymentId || "").trim();
+    let splitPaymentsJson = splitResult.splitPaymentsJson;
     const remarks = String(req.body?.remarks || "").trim();
 
     if (!requestId) {
@@ -1829,7 +1854,7 @@ export const collectCashierNameChangeRequest = async (req, res) => {
     await connection.beginTransaction();
 
     const [requests] = await connection.query(
-      `SELECT customer_id, new_name_requested FROM customer_name_change_requests WHERE id = ? AND status = 'PENDING' AND agency_id = ? FOR UPDATE`,
+      `SELECT customer_id, new_name_requested, service_fee FROM customer_name_change_requests WHERE id = ? AND status = 'PENDING' AND agency_id = ? FOR UPDATE`,
       [requestId, req.user.agency_id],
     );
 
@@ -1841,7 +1866,17 @@ export const collectCashierNameChangeRequest = async (req, res) => {
       });
     }
 
-    const { customer_id, new_name_requested } = requests[0];
+    const { customer_id, new_name_requested, service_fee } = requests[0];
+    if (splitResult.isSplit) {
+      const expected = Number(service_fee || 0);
+      if (expected > 0 && Math.abs(splitResult.breakdown.total - expected) > 0.01) {
+        await connection.rollback();
+        return res.status(400).json({
+          success: false,
+          message: `Sum of split payments (₹${splitResult.breakdown.total.toFixed(2)}) must equal the service fee (₹${expected.toFixed(2)}).`,
+        });
+      }
+    }
 
     await connection.query(
       `
@@ -2105,24 +2140,27 @@ export const collectCashierTransferVoucherRequest = async (req, res) => {
     }
 
     await ensureTransferVoucherPaymentColumns(connection);
+    await ensureSplitPaymentsColumns(connection);
 
     const requestId = Number(req.params.requestId);
-    const payments = Array.isArray(req.body?.payments)
-      ? req.body.payments
-      : null;
-    let paymentMode = String(req.body?.paymentMode || "CASH").toUpperCase();
-    let paymentId = String(req.body?.paymentId || "").trim();
-    let splitPaymentsJson = null;
-
-    if (payments && payments.length > 0) {
-      paymentMode = "SPLIT";
-      paymentId =
-        payments
-          .map((p) => p.paymentId)
-          .filter(Boolean)
-          .join(",") || null;
-      splitPaymentsJson = JSON.stringify(payments);
+    const requestedMode = String(req.body?.paymentMode || "CASH")
+      .trim()
+      .toUpperCase();
+    const splitResult = extractAndValidateSplitPayments(req.body, {
+      requestedMode,
+    });
+    if (splitResult.error) {
+      return res.status(400).json({
+        success: false,
+        message: splitResult.error,
+      });
     }
+
+    let paymentMode = splitResult.isSplit ? "SPLIT" : requestedMode;
+    let paymentId = splitResult.isSplit
+      ? splitResult.paymentId
+      : String(req.body?.paymentId || "").trim();
+    let splitPaymentsJson = splitResult.splitPaymentsJson;
     const remarks = String(req.body?.remarks || "").trim();
 
     if (!requestId) {
@@ -2147,9 +2185,9 @@ export const collectCashierTransferVoucherRequest = async (req, res) => {
       });
     }
 
-    // A transfer voucher is a CASH OUT (deposit refund). A cash payout can never
-    // exceed the cash currently in the drawer.
-    if (paymentMode === "CASH") {
+    // A transfer voucher is a CASH OUT (deposit refund). A cash payout (including
+    // the cash leg of a SPLIT payout) can never exceed the cash currently in the drawer.
+    if (paymentMode === "CASH" || splitResult.isSplit) {
       const [transferRows] = await connection.query(
         "SELECT deposit_liability FROM customer_connection_transfers WHERE id = ? AND status = 'PENDING_MANAGER' AND agency_id = ? LIMIT 1",
         [requestId, agencyId],
@@ -2163,17 +2201,36 @@ export const collectCashierTransferVoucherRequest = async (req, res) => {
       }
 
       const transferAmount = Number(transferRows[0].deposit_liability || 0);
-      const availableCash = await getAvailableCashBalance(
-        connection,
-        agencyId,
-      );
-      if (transferAmount > availableCash) {
+      if (
+        splitResult.isSplit &&
+        transferAmount > 0 &&
+        Math.abs(splitResult.breakdown.total - transferAmount) > 0.01
+      ) {
         return res.status(400).json({
           success: false,
-          message: `Insufficient cash balance. Available ₹${availableCash.toLocaleString("en-IN")}, transfer voucher ₹${transferAmount.toLocaleString("en-IN")}. Pay via UPI/Card/Bank Transfer or reduce the amount.`,
-          availableCash,
-          requestedAmount: transferAmount,
+          message: `Sum of split payments (₹${splitResult.breakdown.total.toFixed(2)}) must equal the transfer voucher amount (₹${transferAmount.toFixed(2)}).`,
         });
+      }
+
+      const cashOutNeeded = splitResult.isSplit
+        ? Number(splitResult.breakdown.cash || 0)
+        : transferAmount;
+
+      if (cashOutNeeded > 0) {
+        const availableCash = await getAvailableCashBalance(
+          connection,
+          agencyId,
+        );
+        if (cashOutNeeded > availableCash) {
+          return res.status(400).json({
+            success: false,
+            message: splitResult.isSplit
+              ? `Insufficient cash balance for split cash portion. Available ₹${availableCash.toLocaleString("en-IN")}, requested cash payout ₹${cashOutNeeded.toLocaleString("en-IN")}. Reduce the cash portion or pay via UPI/Card/Bank Transfer.`
+              : `Insufficient cash balance. Available ₹${availableCash.toLocaleString("en-IN")}, transfer voucher ₹${transferAmount.toLocaleString("en-IN")}. Pay via UPI/Card/Bank Transfer or reduce the amount.`,
+            availableCash,
+            requestedAmount: cashOutNeeded,
+          });
+        }
       }
     }
 
@@ -2405,24 +2462,27 @@ export const collectCashierNewConnectionRequest = async (req, res) => {
     }
 
     await ensureNewConnectionCashierTables(connection);
+    await ensureSplitPaymentsColumns(connection);
 
     const requestId = Number(req.params.requestId);
-    const payments = Array.isArray(req.body?.payments)
-      ? req.body.payments
-      : null;
-    let paymentMode = String(req.body?.paymentMode || "CASH").toUpperCase();
-    let paymentId = String(req.body?.paymentId || "").trim();
-    let splitPaymentsJson = null;
-
-    if (payments && payments.length > 0) {
-      paymentMode = "SPLIT";
-      paymentId =
-        payments
-          .map((p) => p.paymentId)
-          .filter(Boolean)
-          .join(",") || null;
-      splitPaymentsJson = JSON.stringify(payments);
+    const requestedMode = String(req.body?.paymentMode || "CASH")
+      .trim()
+      .toUpperCase();
+    const splitResult = extractAndValidateSplitPayments(req.body, {
+      requestedMode,
+    });
+    if (splitResult.error) {
+      return res.status(400).json({
+        success: false,
+        message: splitResult.error,
+      });
     }
+
+    let paymentMode = splitResult.isSplit ? "SPLIT" : requestedMode;
+    let paymentId = splitResult.isSplit
+      ? splitResult.paymentId
+      : String(req.body?.paymentId || "").trim();
+    let splitPaymentsJson = splitResult.splitPaymentsJson;
     const remarks = String(req.body?.remarks || "").trim();
 
     if (!requestId) {
@@ -2441,6 +2501,28 @@ export const collectCashierNewConnectionRequest = async (req, res) => {
     }
 
     await connection.beginTransaction();
+
+    if (splitResult.isSplit) {
+      const [ncRows] = await connection.query(
+        `SELECT total_amount FROM customer_new_connections WHERE id = ? AND payment_status = 'PENDING_PAYMENT' AND agency_id = ? FOR UPDATE`,
+        [requestId, agencyId],
+      );
+      if (!ncRows.length) {
+        await connection.rollback();
+        return res.status(404).json({
+          success: false,
+          message: "Pending request not found",
+        });
+      }
+      const expected = Number(ncRows[0].total_amount || 0);
+      if (expected > 0 && Math.abs(splitResult.breakdown.total - expected) > 0.01) {
+        await connection.rollback();
+        return res.status(400).json({
+          success: false,
+          message: `Sum of split payments (₹${splitResult.breakdown.total.toFixed(2)}) must equal the connection total (₹${expected.toFixed(2)}).`,
+        });
+      }
+    }
 
     const [result] = await connection.query(
       `
@@ -3118,9 +3200,19 @@ export const recordOfficeSale = async (req, res) => {
       address,
       items = [],
       payment_method: originalPaymentMethod = "CASH",
-      payments = null,
+      payments: rawPayments = null,
+      split_payments: rawSplitPayments = null,
+      splitPayments: rawSplitPaymentsCamel = null,
       empty_returned_qty = undefined,
     } = req.body;
+    const payments =
+      Array.isArray(rawPayments) && rawPayments.length > 0
+        ? rawPayments
+        : Array.isArray(rawSplitPayments) && rawSplitPayments.length > 0
+          ? rawSplitPayments
+          : Array.isArray(rawSplitPaymentsCamel) && rawSplitPaymentsCamel.length > 0
+            ? rawSplitPaymentsCamel
+            : null;
     const payment_method =
       payments && payments.length > 0 ? "SPLIT" : originalPaymentMethod;
 
@@ -3461,7 +3553,15 @@ export const recordOfficeSale = async (req, res) => {
     if (payments && payments.length > 0) {
       let sum = 0;
       for (const p of payments) {
-        sum += Number(p.amount);
+        const amt = Number(p.amount);
+        if (!Number.isFinite(amt) || amt <= 0) {
+          await connection.rollback();
+          return res.status(400).json({
+            success: false,
+            message: "Each split payment amount must be greater than 0",
+          });
+        }
+        sum += amt;
       }
       if (Math.abs(sum - totalAmount) > 0.01) {
         await connection.rollback();
@@ -3473,13 +3573,17 @@ export const recordOfficeSale = async (req, res) => {
 
       for (const p of payments) {
         if (Number(p.amount) > 0) {
+          const rawLegMethod = String(p.method ?? p.mode ?? "CASH").toUpperCase();
+          const methodForRow = ["CASH", "UPI", "CARD"].includes(rawLegMethod)
+            ? rawLegMethod
+            : "UPI";
           await connection.execute(
             `
             INSERT INTO payments
               (sale_id, amount, method, status, type, created_at, agency_id)
             VALUES (?, ?, ?, 'SUCCESS', 'COMPANY', NOW(), ?)
             `,
-            [saleId, Number(p.amount), p.method || "CASH", req.user.agency_id],
+            [saleId, Number(p.amount), methodForRow, req.user.agency_id],
           );
         }
       }
@@ -4424,21 +4528,20 @@ export const createCashierReceipt = async (req, res) => {
 
   // Payment mode defaults to Cash, matching the form's default selection.
   let rawMode = payment_mode ?? paymentMode;
-  let splitPaymentsJson = null;
+  const splitResult = extractAndValidateSplitPayments(req.body, {
+    expectedTotal: numericAmount,
+    requestedMode: rawMode,
+  });
+  if (splitResult.error) {
+    return res.status(400).json({
+      success: false,
+      message: splitResult.error,
+    });
+  }
 
-  if (payments && payments.length > 0) {
-    let sum = 0;
-    for (const p of payments) {
-      sum += Number(p.amount);
-    }
-    if (Math.abs(sum - Number(amount)) > 0.01) {
-      return res.status(400).json({
-        success: false,
-        message: "Sum of split payments must equal the total amount",
-      });
-    }
+  let splitPaymentsJson = splitResult.splitPaymentsJson;
+  if (splitResult.isSplit) {
     rawMode = "SPLIT";
-    splitPaymentsJson = JSON.stringify(payments);
   }
 
   const normalizedMode =
@@ -4839,6 +4942,7 @@ export const getCashFlowEntriesByDate = async (req, res) => {
           WHEN sh.method IN ('ONLINE', 'CARD') THEN 'ONLINE'
           ELSE 'CASH'
         END as payment_mode,
+        NULL as split_payments,
         'IN' as direction,
         COALESCE(sh.settled_at, sh.created_at) as timestamp,
         'Driver Collection Settlement' as description,
@@ -4859,6 +4963,7 @@ export const getCashFlowEntriesByDate = async (req, res) => {
         s.id as reference_id,
         ${iocAmountSql} as amount,
         'ONLINE' as payment_mode,
+        NULL as split_payments,
         'IN' as direction,
         COALESCE(s.delivered_at, s.created_at) as timestamp,
         COALESCE(CONCAT('Booking ', s.booking_number), 'IOC Online Sale') as description,
@@ -4880,6 +4985,7 @@ export const getCashFlowEntriesByDate = async (req, res) => {
         p.id as reference_id,
         p.amount,
         p.method as payment_mode,
+        NULL as split_payments,
         'IN' as direction,
         p.created_at as timestamp,
         'Office Sale Payment' as description,
@@ -4899,6 +5005,7 @@ export const getCashFlowEntriesByDate = async (req, res) => {
         pr.id as reference_id,
         pr.penalty_amount as amount,
         pr.payment_mode,
+        pr.split_payments as split_payments,
         'IN' as direction,
         pr.paid_at as timestamp,
         'PR Penalty Collection' as description,
@@ -4917,6 +5024,7 @@ export const getCashFlowEntriesByDate = async (req, res) => {
         nc.id as reference_id,
         nc.service_fee as amount,
         nc.payment_mode,
+        nc.split_payments as split_payments,
         'IN' as direction,
         nc.approved_at as timestamp,
         'Name Change Request Fee' as description,
@@ -4935,6 +5043,7 @@ export const getCashFlowEntriesByDate = async (req, res) => {
         cnc.id as reference_id,
         cnc.total_amount as amount,
         cnc.payment_mode,
+        cnc.split_payments as split_payments,
         'IN' as direction,
         cnc.paid_at as timestamp,
         'New Connection Payment' as description,
@@ -4953,6 +5062,7 @@ export const getCashFlowEntriesByDate = async (req, res) => {
         cr.id as reference_id,
         cr.amount,
         cr.payment_mode,
+        cr.split_payments as split_payments,
         'IN' as direction,
         cr.created_at as timestamp,
         COALESCE(cr.description, 'Cashier Other Receipt') as description,
@@ -4970,6 +5080,7 @@ export const getCashFlowEntriesByDate = async (req, res) => {
         e.id as reference_id,
         e.amount,
         ${ePaymentMode} as payment_mode,
+        NULL as split_payments,
         'OUT' as direction,
         COALESCE(e.approved_at, e.created_at) as timestamp,
         COALESCE(e.description, e.category, 'Driver Expense') as description,
@@ -4988,6 +5099,7 @@ export const getCashFlowEntriesByDate = async (req, res) => {
         oe.id as reference_id,
         oe.amount,
         ${oePaymentMode} as payment_mode,
+        NULL as split_payments,
         'OUT' as direction,
         COALESCE(oe.created_at, oe.updated_at) as timestamp,
         COALESCE(oe.description, oe.category, 'Office Expense') as description,
@@ -5006,6 +5118,7 @@ export const getCashFlowEntriesByDate = async (req, res) => {
         t.id as reference_id,
         t.deposit_liability as amount,
         t.payment_mode,
+        t.split_payments as split_payments,
         'OUT' as direction,
         t.updated_at as timestamp,
         'Transfer Voucher Deposit Refund' as description,
@@ -5024,6 +5137,7 @@ export const getCashFlowEntriesByDate = async (req, res) => {
         pl.id as reference_id,
         pl.invoice_amount as amount,
         pl.settlement_mode as payment_mode,
+        NULL as split_payments,
         'OUT' as direction,
         COALESCE(pl.settled_at, pl.created_at) as timestamp,
         CONCAT('Driver Purchase ', COALESCE(pl.invoice_number, CONCAT('Load-', pl.id))) as description,
@@ -5045,6 +5159,7 @@ export const getCashFlowEntriesByDate = async (req, res) => {
         op.id as reference_id,
         op.total_amount as amount,
         op.settlement_mode as payment_mode,
+        NULL as split_payments,
         'OUT' as direction,
         COALESCE(op.created_at, op.purchase_date) as timestamp,
         CONCAT(COALESCE(op.item_name, 'Office Purchase'), IF(op.party_name IS NOT NULL AND op.party_name <> '', CONCAT(' - ', op.party_name), '')) as description,
@@ -5064,6 +5179,7 @@ export const getCashFlowEntriesByDate = async (req, res) => {
         pcp.id as reference_id,
         pcp.amount as amount,
         pcp.payment_mode as payment_mode,
+        NULL as split_payments,
         CASE WHEN pcp.source_type = 'RETURN' THEN 'IN' ELSE 'OUT' END as direction,
         COALESCE(pcp.created_at, pcp.payment_date) as timestamp,
         COALESCE(pcp.notes, CONCAT('Credit Settlement (', pcp.source_type, ' #', pcp.reference_id, ')')) as description,
@@ -5082,6 +5198,7 @@ export const getCashFlowEntriesByDate = async (req, res) => {
         ecl.id as reference_id,
         ecl.invoice_amount as amount,
         ecl.settlement_mode as payment_mode,
+        NULL as split_payments,
         'IN' as direction,
         COALESCE(ecl.settled_at, ecl.created_at) as timestamp,
         CONCAT('Purchase Return ', COALESCE(ecl.erv_number, CONCAT('Load-', ecl.id))) as description,
@@ -5135,9 +5252,19 @@ export const getCashFlowEntriesByDate = async (req, res) => {
       const direction = entry.direction === "OUT" ? "OUT" : "IN";
       referenceCounters[direction] += 1;
       const prefix = direction === "IN" ? "CI" : "CO";
+      const nullAsCash =
+        entry.type === "DRIVER_PURCHASE_EXPENSE" ||
+        entry.type === "OFFICE_EXPENSE";
+      const normalizedMode =
+        !entry.payment_mode && nullAsCash ? "CASH" : entry.payment_mode;
+      const breakdown = getEntryPaymentBreakdown({
+        ...entry,
+        payment_mode: normalizedMode,
+      });
 
       return {
         ...entry,
+        ...breakdown,
         display_reference: `${prefix}-${String(
           referenceCounters[direction],
         ).padStart(4, "0")}`,
